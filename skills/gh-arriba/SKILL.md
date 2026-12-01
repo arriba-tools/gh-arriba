@@ -193,10 +193,13 @@ gh arriba dependabot dismiss 42 --reason not_used --comment "Only used in tests.
 
 ## Skills
 
-This guide is the skill `gh-arriba`, one of the skills bundled with the extension.
+This guide is the skill `gh-arriba`. Longer procedures are skills of their own, so read one only
+when the user asks for that task.
 
 | Task | Command |
 |------|---------|
+| Review and merge Dependabot PRs with the user | `gh arriba --skill show dependabot-merge` |
+| Triage Dependabot security alerts with the user | `gh arriba --skill show dependabot-triage` |
 | List the bundled skills | `gh arriba --skill list` |
 | Write a skill as a tar stream, for a skill installer | `gh arriba --skill export gh-arriba` |
 

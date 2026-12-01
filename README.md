@@ -45,7 +45,7 @@ Upgrade with `gh extension upgrade arriba`.
 `gh arriba --skill` prints a guide written for coding agents: the commands, how to wait on CI
 without polling, and what each exit status means. It always describes the installed version.
 
-The guide is a skill bundled in the binary, served through the flags of the
+Longer procedures ship as skills of their own, served through the flags of the
 [Skillflag](https://github.com/osolmaz/skillflag) convention:
 
 | Command | Prints |
@@ -57,12 +57,15 @@ The guide is a skill bundled in the binary, served through the flags of the
 | Skill | Use |
 |-------|-----|
 | `gh-arriba` | The guide to the commands, which `--skill` alone prints |
+| `dependabot-merge` | Review and merge Dependabot PRs with the user, one at a time |
+| `dependabot-triage` | Triage Dependabot security alerts with the user, one at a time |
 
 An agent reads a skill with `show`. To install one instead, unpack an export into the agent's
 skills directory, or pipe it to a Skillflag installer:
 
 ```
-gh arriba --skill export gh-arriba | tar -x -C ~/.claude/skills
+mkdir -p ~/.claude/skills
+gh arriba --skill export dependabot-merge | tar -x -C ~/.claude/skills
 ```
 
 An installed copy does not follow the extension, so export it again after an upgrade.
