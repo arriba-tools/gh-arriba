@@ -10,6 +10,7 @@ use crate::context::{Ctx, git};
 use crate::notify::{self, Note};
 use crate::output;
 use crate::pr::rollup::latest;
+use crate::wait::TimedOut;
 
 /// Outcome of one check, folding check-run conclusions and commit-status states together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -328,10 +329,11 @@ fn wait(ctx: &Ctx, prs: &[PrRef], args: &ChecksArgs, deadline: Instant) -> Resul
             print_statuses(ctx, &statuses)?;
             fail_on_failures(&statuses)?;
             let pending: usize = statuses.iter().map(|s| s.counts.pending).sum();
-            bail!(
+            return Err(TimedOut(format!(
                 "Timed out after {} minutes with {pending} checks pending",
                 args.timeout
-            );
+            ))
+            .into());
         }
         std::thread::sleep(Duration::from_secs(args.interval));
     }
@@ -375,10 +377,11 @@ fn await_head(
         }
         let head: String = status.head_oid.chars().take(8).collect();
         if Instant::now() >= deadline {
-            bail!(
+            return Err(TimedOut(format!(
                 "{pr} head is still {head} after {} minutes, not {short}",
                 args.timeout
-            );
+            ))
+            .into());
         }
         if !announced {
             let line = format!("#{} head is {head}, waiting for {short}", pr.number);
@@ -585,6 +588,43 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].title, "o/r#1: 1 check pending");
         m.assert();
+    }
+
+    #[test]
+    fn a_timeout_exits_apart_from_a_failed_check() {
+        use crate::wait::exit_status;
+        let mut server = Server::new();
+        mock_rollup(
+            &mut server,
+            "o",
+            1,
+            vec![run_node("Ubuntu", "Build", "QUEUED", None)],
+        );
+        mock_rollup(
+            &mut server,
+            "o",
+            2,
+            vec![
+                run_node("Ubuntu", "Build", "QUEUED", None),
+                run_node("macOS", "Build", "COMPLETED", Some("FAILURE")),
+            ],
+        );
+        let waiting = |pr: &str| ChecksArgs {
+            wait: true,
+            ..args(&[pr])
+        };
+        let pending = run(&ctx(&server, true), waiting("1")).unwrap_err();
+        assert_eq!(exit_status(&pending), 3);
+        // A failed check outranks the checks still pending at the timeout.
+        let failed = run(&ctx(&server, true), waiting("2")).unwrap_err();
+        assert_eq!(failed.to_string(), "1 check failed");
+        assert_eq!(exit_status(&failed), 1);
+        // The head never becoming the commit asked for is a timeout too.
+        let head = ChecksArgs {
+            sha: Some("ffff0000".into()),
+            ..args(&["1"])
+        };
+        assert_eq!(exit_status(&run(&ctx(&server, true), head).unwrap_err()), 3);
     }
 
     #[test]

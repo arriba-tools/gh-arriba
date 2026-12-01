@@ -24,12 +24,23 @@ mod worktree;
 
 use anyhow::Result;
 use clap::Parser;
+use std::process::ExitCode;
 
 use api::Client;
 use cli::{Cli, Command};
 use context::Ctx;
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            ExitCode::from(wait::exit_status(&e))
+        }
+    }
+}
+
+fn run() -> Result<()> {
     // Exit quietly when stdout closes early, as when piped into head, instead of panicking.
     #[cfg(unix)]
     unsafe {
