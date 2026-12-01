@@ -39,6 +39,8 @@ pub enum Command {
     #[command(subcommand)]
     Run(RunCommand),
     /// Dispatch the repo's release workflow with a version bump
+    ///
+    /// With --watch, exits 1 when the run failed and 3 when it is still going after an hour.
     Release(ReleaseArgs),
     /// Wait on an issue for new comments, or on a repo for labelled issues
     #[command(subcommand)]
@@ -90,6 +92,9 @@ pub enum PrCommand {
     /// Write the whole discussion as grep-friendly text
     Dump(DumpArgs),
     /// Summarize a PR's state and checks, failing when a check failed
+    ///
+    /// Exits 1 when a check failed. With --wait or --sha, exits 3 when the timeout passes before
+    /// the checks finish or the head arrives.
     Checks(ChecksArgs),
     /// Rerun failed and cancelled checks on a PR, your PRs, or every open PR
     Retry(RetryArgs),
@@ -405,8 +410,13 @@ pub enum RunCommand {
     /// Download job logs to files for searching
     Logs(LogsArgs),
     /// Follow runs until their jobs finish, failing if any job fails
+    ///
+    /// Exits 1 when a job failed, and 3 when the timeout passes with runs still going.
     Watch(WatchArgs),
     /// Dispatch a workflow and print the run it starts
+    ///
+    /// With --watch, exits 1 when a job failed and 3 when the timeout passes with the run still
+    /// going.
     Dispatch(DispatchArgs),
     /// List, download, or prune the artifacts of runs
     Artifacts(ArtifactsArgs),

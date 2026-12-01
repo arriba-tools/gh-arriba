@@ -26,6 +26,7 @@ agents can drive the same workflows a person runs by hand.
   - [Notifications](#notifications)
   - [Inbox](#inbox)
   - [Options](#options)
+  - [Exit status](#exit-status)
 - [Examples](#examples)
 - [Authentication](#authentication)
 - [Development](#development)
@@ -235,6 +236,20 @@ back. Pass `-R owner/repo` to clean one repo's threads.
 | `-h`, `--help` | Print help for any command |
 | `-V`, `--version` | Print version information |
 
+### Exit status
+
+| Status | Meaning |
+|--------|---------|
+| 0 | The command did what it was asked |
+| 1 | It failed, as when a check or a job failed |
+| 2 | The arguments were wrong |
+| 3 | A wait reached its `--timeout` first |
+| 4 | GitHub stayed out of reach, from `issue watch` and `repo watch` |
+
+`pr checks --wait`, `pr checks --sha`, `run watch`, `run dispatch --watch`, and `release --watch`
+exit 3 on a timeout, so a script can tell a wait that ran out of time from a failed check. A check
+or job that failed before the timeout still exits 1.
+
 ## Examples
 
 Work through review feedback on the current branch's PR:
@@ -315,7 +330,8 @@ Wait for CI after pushing, printing each check as it finishes and failing if any
 git push && gh arriba pr checks --sha HEAD --wait --fail-fast
 ```
 
-`--sha` waits for GitHub to see the push first, so the checks reported are the new commit's.
+`--sha` waits for GitHub to see the push first, so the checks reported are the new commit's. The
+command exits 1 when a check failed and 3 when `--timeout` passed with checks still pending.
 
 Add `--notify` for a desktop notification per PR when the checks finish, fail with `--fail-fast`, or
 time out.
@@ -337,7 +353,8 @@ gh arriba pr failures --grep 'undefined reference|LNK2019'
 Logs of finished jobs are saved once, and later `run logs` and `pr failures` calls read the saved copy
 instead of downloading it again. Pass `--refresh` to download them anyway.
 
-Follow a run and print each job as it finishes, exiting non-zero if any fails:
+Follow a run and print each job as it finishes, exiting 1 if any fails and 3 if `--timeout` passes
+first:
 
 ```
 gh arriba run watch https://github.com/owner/repo/actions/runs/123456

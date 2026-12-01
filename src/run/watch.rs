@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -9,6 +9,7 @@ use crate::api::{Repo, is_failed};
 use crate::context::Ctx;
 use crate::notify::{self, Note};
 use crate::output;
+use crate::wait::TimedOut;
 
 /// How often to poll, how long to keep at it, and which jobs to wait for.
 pub struct Wait {
@@ -218,11 +219,15 @@ pub fn watch(ctx: &Ctx, runs: &[(Repo, u64)], wait: &Wait) -> Result<Vec<RunStat
                 .filter(|s| !s.finished())
                 .map(|s| format!("{} ({})", s.workflow, s.id))
                 .collect();
-            bail!(
+            let timed_out = format!(
                 "Timed out after {} with runs still going: {}",
                 output::duration(wait.timeout.as_secs() as i64),
                 pending.join(", ")
             );
+            // A job that already failed outranks the runs still going, so the status stays 1.
+            let seen: Vec<RunState> = states_now.into_iter().cloned().collect();
+            check(&seen).with_context(|| timed_out.clone())?;
+            return Err(TimedOut(timed_out).into());
         }
         std::thread::sleep(wait.interval);
     }
@@ -548,6 +553,60 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(err, "Timed out after 0s with runs still going: CI (9)");
+    }
+
+    #[test]
+    fn a_timeout_exits_apart_from_a_failed_job() {
+        use crate::wait::exit_status;
+        let mut server = Server::new();
+        serve_run(
+            &mut server,
+            "in_progress",
+            json!([{"id": 1, "name": "Build", "status": "in_progress"}]),
+            1,
+        );
+        let wait = Wait {
+            interval: Duration::from_secs(60),
+            timeout: Duration::ZERO,
+            job: None,
+            notify: false,
+        };
+        let timed_out = watch(&ctx(&server), &[(Repo::parse("o/r").unwrap(), 9)], &wait);
+        assert_eq!(exit_status(&timed_out.unwrap_err()), 3);
+
+        let failed = run(
+            "completed",
+            Some("failure"),
+            &[job(1, "Ubuntu", "completed", Some("failure"))],
+        );
+        assert_eq!(exit_status(&check(&[failed]).unwrap_err()), 1);
+    }
+
+    #[test]
+    fn a_failed_job_outranks_the_timeout() {
+        use crate::wait::exit_status;
+        let mut server = Server::new();
+        serve_run(
+            &mut server,
+            "in_progress",
+            json!([
+                {"id": 1, "name": "Build", "status": "completed", "conclusion": "failure"},
+                {"id": 2, "name": "Test", "status": "in_progress"},
+            ]),
+            1,
+        );
+        let wait = Wait {
+            interval: Duration::from_secs(60),
+            timeout: Duration::ZERO,
+            job: None,
+            notify: false,
+        };
+        let err = watch(&ctx(&server), &[(Repo::parse("o/r").unwrap(), 9)], &wait).unwrap_err();
+        assert_eq!(exit_status(&err), 1);
+        assert_eq!(
+            format!("{err:#}"),
+            "Timed out after 0s with runs still going: CI (9): Failed: CI: Build"
+        );
     }
 
     #[test]

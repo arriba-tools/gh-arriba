@@ -14,10 +14,32 @@ use crate::api::Repo;
 use crate::context::Ctx;
 use crate::output;
 
-/// Exit status when nothing arrived before the timeout.
-const EXIT_TIMED_OUT: i32 = 3;
+/// Exit status when a wait reached its timeout.
+pub const EXIT_TIMED_OUT: u8 = 3;
 /// Exit status when GitHub stayed out of reach.
-const EXIT_UNREACHABLE: i32 = 4;
+const EXIT_UNREACHABLE: u8 = 4;
+
+/// A wait that reached its timeout, which exits with EXIT_TIMED_OUT so a caller can tell it from
+/// a wait that found a failure.
+#[derive(Debug)]
+pub struct TimedOut(pub String);
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
+/// The exit status for the error that ended a command.
+pub fn exit_status(error: &anyhow::Error) -> u8 {
+    if error.downcast_ref::<TimedOut>().is_some() {
+        EXIT_TIMED_OUT
+    } else {
+        1
+    }
+}
 /// The longest pause between polls while GitHub is out of reach, unless --interval is longer.
 const BACKOFF_CAP: Duration = Duration::from_secs(300);
 /// How far back a named watch looks the first time it runs.
@@ -246,11 +268,11 @@ pub fn finish<T: Serialize>(
                     output::duration(wait.timeout.as_secs() as i64)
                 ),
             );
-            std::process::exit(EXIT_TIMED_OUT);
+            std::process::exit(EXIT_TIMED_OUT.into());
         }
         Outcome::Unreachable(fails, error) => {
             eprintln!("GitHub failed {fails} polls in a row, the last with: {error}");
-            std::process::exit(EXIT_UNREACHABLE);
+            std::process::exit(EXIT_UNREACHABLE.into());
         }
     }
 }
@@ -501,6 +523,16 @@ mod tests {
         });
         assert_eq!(err.unwrap_err().to_string(), "GitHub API 404");
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn a_timeout_exits_apart_from_a_failure() {
+        let timed_out = anyhow::Error::new(TimedOut("Timed out after 30 minutes".into()));
+        assert_eq!(timed_out.to_string(), "Timed out after 30 minutes");
+        assert_eq!(exit_status(&timed_out), 3);
+        // Context added on the way up keeps the status.
+        assert_eq!(exit_status(&timed_out.context("Release run 9")), 3);
+        assert_eq!(exit_status(&anyhow::anyhow!("1 check failed")), 1);
     }
 
     #[test]
