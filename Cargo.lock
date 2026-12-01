@@ -517,6 +517,7 @@ dependencies = [
  "mockito",
  "regex",
  "reqwest",
+ "ring",
  "secretscan",
  "serde",
  "serde_json",

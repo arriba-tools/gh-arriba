@@ -1,3 +1,8 @@
+---
+name: gh-arriba
+description: Wait on CI, work review threads and pending reviews, read failure logs, rebase with signatures, release, and handle Dependabot with the gh arriba extension. Use for any GitHub pull request, workflow run, or release task.
+---
+
 # gh-arriba
 
 `gh arriba` is a `gh` extension for what `gh` lacks or gets wrong: waiting on CI, review threads,
@@ -185,6 +190,15 @@ gh arriba dependabot dismiss 42 --reason not_used --comment "Only used in tests.
 
 `--auto` enables auto-merge, and requests a rebase where a PR conflicts. `--reason` is `fix_started`, `inaccurate`,
 `no_bandwidth`, `not_used`, or `tolerable_risk`.
+
+## Skills
+
+This guide is the skill `gh-arriba`, one of the skills bundled with the extension.
+
+| Task | Command |
+|------|---------|
+| List the bundled skills | `gh arriba --skill list` |
+| Write a skill as a tar stream, for a skill installer | `gh arriba --skill export gh-arriba` |
 
 ## Uploads
 

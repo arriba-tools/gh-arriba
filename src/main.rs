@@ -17,22 +17,28 @@ mod release;
 mod repo;
 mod run;
 mod runners;
+mod skill;
 mod upload;
 mod wait;
 mod workflow;
 mod worktree;
 
 use anyhow::Result;
-use clap::Parser;
 use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser};
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 use api::Client;
 use cli::{Cli, Command};
 use context::Ctx;
 
-/// The guide `--skill` prints.
-const SKILL: &str = include_str!("skill.md");
+/// What a command line asks for.
+enum Asked {
+    Command(Box<Cli>),
+    /// The words after `--skill`, and whether `--json` came with them.
+    Skill(Vec<String>, bool),
+}
 
 fn main() -> ExitCode {
     match run() {
@@ -44,9 +50,31 @@ fn main() -> ExitCode {
     }
 }
 
-/// Whether --skill is among the arguments.
-fn asks_for_skill() -> bool {
-    std::env::args_os().any(|arg| arg == "--skill")
+/// Parse a command line, on which `--skill` stands in for the command.
+fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<Asked, clap::Error> {
+    let argv: Vec<OsString> = argv.into_iter().collect();
+    match Cli::try_parse_from(&argv) {
+        Ok(cli) if cli.skill.is_none() => Ok(Asked::Command(Box::new(cli))),
+        Ok(_) => Err(Cli::command().error(
+            ErrorKind::ArgumentConflict,
+            "--skill cannot be used with a command",
+        )),
+        // Clap requires a command, so --skill is read from a parse that requires none.
+        Err(e) if e.kind() == ErrorKind::MissingSubcommand => {
+            let lenient = Cli::command().subcommand_required(false);
+            match lenient.try_get_matches_from(&argv) {
+                Ok(found) if found.contains_id("skill") => {
+                    let request = found.get_many::<String>("skill");
+                    Ok(Asked::Skill(
+                        request.unwrap_or_default().cloned().collect(),
+                        found.get_flag("json"),
+                    ))
+                }
+                _ => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn run() -> Result<()> {
@@ -56,14 +84,10 @@ fn run() -> Result<()> {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
-    let cli = match Cli::try_parse() {
-        Ok(cli) if !cli.skill => cli,
-        // Alone, --skill fails the parse, since clap requires a command.
-        Err(e) if e.kind() != ErrorKind::MissingSubcommand || !asks_for_skill() => e.exit(),
-        _ => {
-            print!("{SKILL}");
-            return Ok(());
-        }
+    let cli = match parse(std::env::args_os()) {
+        Ok(Asked::Command(cli)) => *cli,
+        Ok(Asked::Skill(request, json)) => return skill::run(&request, json),
+        Err(e) => e.exit(),
     };
 
     // Built on first use, so commands that never reach GitHub need no token.
@@ -124,10 +148,18 @@ mod tests {
         out
     }
 
-    /// Each `gh arriba` invocation the guide shows, from its code blocks and its tables.
-    fn invocations() -> Vec<String> {
+    fn argv(line: &str) -> Vec<OsString> {
+        words(&line.replacen("gh arriba", "gh-arriba", 1))
+            .into_iter()
+            .map(OsString::from)
+            .collect()
+    }
+
+    /// Each `gh arriba` invocation a skill shows, from its code blocks and its tables.
+    fn invocations(text: &str) -> Vec<String> {
         let mut found = Vec::new();
-        for line in SKILL.lines() {
+        // A backslash continues a command on the next line.
+        for line in text.replace("\\\n", "").lines() {
             let spans: Vec<&str> = if line.starts_with("gh arriba ") {
                 // A trailing comment or a heredoc is not part of the command.
                 let end = line.find("  #").or(line.find(" <<")).unwrap_or(line.len());
@@ -147,16 +179,72 @@ mod tests {
     }
 
     #[test]
-    fn the_guide_shows_only_commands_that_parse() {
-        let shown = invocations();
-        // Every code block and both tables of commands contribute.
-        assert!(shown.len() > 40, "found only {}", shown.len());
-        for line in shown {
-            let argv = words(&line.replacen("gh arriba", "gh-arriba", 1));
-            if let Err(e) = Cli::try_parse_from(&argv) {
-                panic!("{line}\n{e}");
+    fn the_skills_show_only_commands_that_parse() {
+        let mut total = 0;
+        for skill in skill::SKILLS {
+            let shown = invocations(skill.text);
+            assert!(!shown.is_empty(), "{} shows no command", skill.id);
+            total += shown.len();
+            for line in shown {
+                match parse(argv(&line)) {
+                    Ok(Asked::Command(_)) => {}
+                    // A request must also name a skill that exists.
+                    Ok(Asked::Skill(request, json)) => {
+                        if let Err(e) = skill::render(&request, json) {
+                            panic!("{line}\n{e}");
+                        }
+                    }
+                    Err(e) => panic!("{line}\n{e}"),
+                }
             }
         }
+        // Every code block and each table of commands contributes.
+        assert!(total > 50, "found only {total}");
+    }
+
+    #[test]
+    fn a_continued_command_is_one_invocation() {
+        let text = "gh arriba pr reply 7 \\\n  \"Fixed.\" --resolve\ngh pr view 7\n";
+        assert_eq!(
+            invocations(text),
+            ["gh arriba pr reply 7   \"Fixed.\" --resolve"]
+        );
+    }
+
+    #[test]
+    fn skill_stands_in_for_the_command() {
+        let asked = |line: &str| parse(argv(line));
+        let request = |line: &str| match asked(line) {
+            Ok(Asked::Skill(request, json)) => (request.join(" "), json),
+            Ok(Asked::Command(_)) => panic!("{line} parsed as a command"),
+            Err(e) => panic!("{line}\n{e}"),
+        };
+        assert_eq!(request("gh arriba --skill"), (String::new(), false));
+        assert_eq!(request("gh arriba --skill list"), ("list".into(), false));
+        assert_eq!(
+            request("gh arriba --skill list --json"),
+            ("list".into(), true)
+        );
+        assert_eq!(
+            request("gh arriba --json --skill list"),
+            ("list".into(), true)
+        );
+        assert_eq!(
+            request("gh arriba --skill export gh-arriba"),
+            ("export gh-arriba".into(), false)
+        );
+
+        let kind = |line: &str| asked(line).err().map(|e| e.kind());
+        // Without --skill a command is still required.
+        assert_eq!(kind("gh arriba --json"), Some(ErrorKind::MissingSubcommand));
+        assert_eq!(
+            kind("gh arriba --skill show gh-arriba pr checks"),
+            Some(ErrorKind::ArgumentConflict)
+        );
+        assert!(matches!(
+            asked("gh arriba pr checks 7"),
+            Ok(Asked::Command(_))
+        ));
     }
 
     #[test]
