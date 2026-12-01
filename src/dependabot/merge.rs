@@ -400,8 +400,12 @@ impl Merger<'_> {
         // `gh pr merge --auto` does. A PR waiting on a rebase never qualifies, and its cached state
         // may predate the conflict that sent it here.
         if !rebase && immediately_mergeable(&pr.merge_state) {
-            self.merge(pr)?;
-            return Ok(format!("merged ({})", method_name(self.method)));
+            return match self.merge(pr) {
+                Ok(()) => Ok(format!("merged ({})", method_name(self.method))),
+                // An earlier merge in this run made the PR conflict after its state was read.
+                Err(e) if is_conflict(&e) => self.auto(pr, true),
+                Err(e) => Err(e),
+            };
         }
         if let Err(e) = self.enable_auto_merge(pr) {
             // The PR became mergeable after the approval above.
@@ -734,6 +738,49 @@ mod tests {
             ];
             let err = run(&ctx(&server, json), args(&[1, 2, 3], false, true)).unwrap_err();
             assert_eq!(err.to_string(), "1 PR(s) were not merged");
+            for m in mocks {
+                m.assert();
+            }
+        }
+    }
+
+    #[test]
+    fn auto_merge_waits_for_a_rebase_when_an_earlier_merge_made_the_pr_conflict() {
+        for json in [false, true] {
+            let mut server = Server::new();
+            mock_prs(
+                &mut server,
+                false,
+                &[
+                    node(
+                        "o/r",
+                        1,
+                        "Bump a from 1.0.0 to 1.0.1",
+                        "MERGEABLE",
+                        "CLEAN",
+                        None,
+                    ),
+                    // Clean when listed, but it conflicts once the first lands.
+                    node(
+                        "o/r",
+                        2,
+                        "Bump b from 1.0.0 to 1.0.1",
+                        "MERGEABLE",
+                        "CLEAN",
+                        None,
+                    ),
+                ],
+            );
+            let mocks = [
+                approve(&mut server, 1),
+                merge(&mut server, 1, "rebase", 200),
+                delete(&mut server, 1, 204),
+                approve(&mut server, 2),
+                merge(&mut server, 2, "rebase", 405),
+                auto(&mut server, 2, None),
+                comment(&mut server, 2, "@dependabot rebase"),
+            ];
+            run(&ctx(&server, json), args(&[1, 2], false, true)).unwrap();
             for m in mocks {
                 m.assert();
             }
