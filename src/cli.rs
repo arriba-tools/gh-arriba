@@ -12,6 +12,10 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
 
+    /// Print a guide to these commands for AI agents
+    #[arg(long)]
+    pub skill: bool,
+
     /// Target repository as OWNER/REPO (default: current repo)
     #[arg(short = 'R', long, global = true, value_name = "OWNER/REPO")]
     pub repo: Option<String>,

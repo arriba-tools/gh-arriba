@@ -42,11 +42,14 @@ Upgrade with `gh extension upgrade arriba`.
 
 ## Use with Claude
 
+`gh arriba --skill` prints a guide written for coding agents: the commands, how to wait on CI
+without polling, and what each exit status means. It always describes the installed version.
+
 Add this line to `~/.claude/CLAUDE.md` so Claude Code reaches for `gh arriba` where `gh` falls
 short:
 
 ```
-* Use `gh arriba` for what `gh` lacks, such as PR review threads, pending reviews, CI reruns, job logs, releases, and Dependabot. Run `gh arriba --help` for the commands.
+* Use `gh arriba` for what `gh` lacks, such as waiting on CI, PR review threads, pending reviews, CI reruns, job logs, releases, and Dependabot. Run `gh arriba --skill` for a guide to the commands.
 ```
 
 To hear when Claude Code needs you, see [Claude Code notifications](#claude-code-notifications).
@@ -233,6 +236,7 @@ back. Pass `-R owner/repo` to clean one repo's threads.
 | `-R`, `--repo <OWNER/REPO>` | Target repository (default: current repo) |
 | `--json` | Print machine-readable JSON |
 | `-y`, `--yes` | Skip confirmation prompts |
+| `--skill` | Print a guide to the commands for AI agents |
 | `-h`, `--help` | Print help for any command |
 | `-V`, `--version` | Print version information |
 
