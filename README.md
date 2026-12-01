@@ -45,6 +45,28 @@ Upgrade with `gh extension upgrade arriba`.
 `gh arriba --skill` prints a guide written for coding agents: the commands, how to wait on CI
 without polling, and what each exit status means. It always describes the installed version.
 
+The guide is a skill bundled in the binary, served through the flags of the
+[Skillflag](https://github.com/osolmaz/skillflag) convention:
+
+| Command | Prints |
+|---------|--------|
+| `gh arriba --skill list` | Each skill's ID and summary, or with `--json` its version and digest too |
+| `gh arriba --skill show <ID>` | One skill's `SKILL.md` |
+| `gh arriba --skill export <ID>` | One skill's directory as a tar stream |
+
+| Skill | Use |
+|-------|-----|
+| `gh-arriba` | The guide to the commands, which `--skill` alone prints |
+
+An agent reads a skill with `show`. To install one instead, unpack an export into the agent's
+skills directory, or pipe it to a Skillflag installer:
+
+```
+gh arriba --skill export gh-arriba | tar -x -C ~/.claude/skills
+```
+
+An installed copy does not follow the extension, so export it again after an upgrade.
+
 Add this line to `~/.claude/CLAUDE.md` so Claude Code reaches for `gh arriba` where `gh` falls
 short:
 
@@ -236,7 +258,7 @@ back. Pass `-R owner/repo` to clean one repo's threads.
 | `-R`, `--repo <OWNER/REPO>` | Target repository (default: current repo) |
 | `--json` | Print machine-readable JSON |
 | `-y`, `--yes` | Skip confirmation prompts |
-| `--skill` | Print a guide to the commands for AI agents |
+| `--skill [<REQUEST> <ID>]` | Print a guide for AI agents, or the bundled skills with `list`, `show ID`, or `export ID` |
 | `-h`, `--help` | Print help for any command |
 | `-V`, `--version` | Print version information |
 
