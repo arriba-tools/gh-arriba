@@ -213,6 +213,14 @@ gh arriba pr reply 2468013579 "Fixed, it now renders like this. $img"
 `upload` prints the markdown that shows each image. It needs write access to the repository, and an
 upload cannot be undone.
 
+An image stored against a private repository shows only to readers of that repository, so it renders
+broken in a gist. For a gist, push the image into the gist with `--gist` and embed the URL it prints.
+It takes only your own gists, and replaces a file of the same name:
+
+```bash
+img=$(gh arriba upload --gist https://gist.github.com/me/0123abcd './graph.svg#Throughput')
+```
+
 ## Other Commands
 
 | Command | Description |

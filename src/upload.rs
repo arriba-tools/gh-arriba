@@ -1,14 +1,25 @@
 //! Upload images for use inline in comments and print the markdown that shows them.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use reqwest::Url;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::api::attachments;
+use crate::api::gists::{Gist, GistClient};
 use crate::cli::UploadArgs;
-use crate::context::Ctx;
+use crate::context::{self, Ctx, git_in};
 use crate::output;
+
+/// Git config under which gh answers for the credentials of a gist's remote.
+const GIT_CREDENTIALS: [&str; 4] = [
+    "-c",
+    "credential.helper=",
+    "-c",
+    "credential.helper=!gh auth git-credential",
+];
 
 /// Largest image GitHub takes for use in a comment.
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
@@ -48,6 +59,16 @@ pub fn run(ctx: &Ctx, args: UploadArgs) -> Result<()> {
         .iter()
         .map(|a| Image::from_arg(a))
         .collect::<Result<Vec<_>>>()?;
+    if let Some(gist) = &args.gist {
+        let uploaded = to_gist(ctx, gist, &images)?;
+        if ctx.json {
+            return output::print_json(&uploaded);
+        }
+        for u in &uploaded {
+            println!("{}", u.markdown);
+        }
+        return Ok(());
+    }
     let id = attachments::target(&ctx.client, &ctx.repo()?)?;
 
     // What uploaded before a failure is still reported, since nothing else records its URL.
@@ -185,6 +206,140 @@ fn escape_alt(alt: &str) -> String {
         .replace('[', r"\[")
         .replace(']', r"\]")
         .replace(['\r', '\n'], " ")
+}
+
+/// Push the images into the viewer's gist `arg` in one commit, and link each by its raw URL.
+fn to_gist(ctx: &Ctx, arg: &str, images: &[Image]) -> Result<Vec<Uploaded>> {
+    // A gist is one flat directory, so two images of one name would land on the same file.
+    let mut names = HashSet::new();
+    if let Some(image) = images.iter().find(|i| !names.insert(i.name.as_str())) {
+        bail!(
+            "Two images are named {}, and a gist holds one file per name",
+            image.name
+        );
+    }
+    let id = gist_id(arg)?;
+    let gist = GistClient::new(&ctx.client).get_gist(&id)?;
+    let owner = gist.owner.as_ref().map_or("", |o| o.login.as_str());
+    // Only the owner can push, and this says why where a refused push would not.
+    if !owner.eq_ignore_ascii_case(ctx.client.viewer()?) {
+        bail!("Gist {id} belongs to {owner}, and only your own gists take uploads");
+    }
+    let remote = gist
+        .git_push_url
+        .as_deref()
+        .context("GitHub returned no git URL for the gist")?;
+    let base = raw_base(&gist)?;
+
+    let checkout = Checkout::new(&id);
+    let path = checkout
+        .0
+        .to_str()
+        .context("The temporary directory is not UTF-8")?;
+    git_remote(None, &["clone", "--quiet", "--depth", "1", remote, path])?;
+    if commit(&checkout.0, images)? {
+        git_remote(Some(&checkout.0), &["push", "--quiet", "origin", "HEAD"])?;
+    }
+
+    images
+        .iter()
+        .map(|image| {
+            let url = raw_url(&base, &image.name)?;
+            Ok(Uploaded {
+                path: image.path.clone(),
+                markdown: image.markdown(&url),
+                url,
+            })
+        })
+        .collect()
+}
+
+/// The gist ID in an ID or a gist URL, which may end in `.git` or a `#file-` anchor.
+fn gist_id(arg: &str) -> Result<String> {
+    let path = arg.split(['#', '?']).next().unwrap_or_default();
+    let last = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let id = last.strip_suffix(".git").unwrap_or(last);
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        bail!("{arg} is not a gist ID or URL");
+    }
+    Ok(id.to_string())
+}
+
+/// Where the gist serves its files at the latest revision. A file's raw URL names a revision
+/// after `/raw/`, and without it the URL follows the gist as it changes.
+fn raw_base(gist: &Gist) -> Result<Url> {
+    let raw = gist
+        .files
+        .values()
+        .flatten()
+        .find_map(|f| f.raw_url.as_deref())
+        .context("GitHub returned no raw URL for the gist's files")?;
+    let unexpected = || format!("Unexpected raw URL {raw}");
+    let (base, _) = raw.split_once("/raw/").with_context(unexpected)?;
+    Url::parse(&format!("{base}/raw/")).with_context(unexpected)
+}
+
+/// The raw URL of `name` under `base`, encoded as one path segment.
+fn raw_url(base: &Url, name: &str) -> Result<String> {
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .map_err(|()| anyhow!("{base} cannot take a file name"))?
+        .pop_if_empty()
+        .push(name);
+    Ok(url.into())
+}
+
+/// Copy the images into a clone of the gist and commit them. False when the gist already holds
+/// them as they are, which leaves nothing to push.
+fn commit(dir: &Path, images: &[Image]) -> Result<bool> {
+    for image in images {
+        fs::copy(&image.path, dir.join(&image.name))
+            .with_context(|| format!("Cannot copy {}", image.path))?;
+    }
+    let names: Vec<&str> = images.iter().map(|i| i.name.as_str()).collect();
+    let mut add = vec!["add", "--"];
+    add.extend(&names);
+    git_in(dir, &add)?;
+    if git_in(dir, &["status", "--porcelain"])?.is_empty() {
+        return Ok(false);
+    }
+    git_in(
+        dir,
+        &[
+            "commit",
+            "--quiet",
+            "-m",
+            &format!("Upload {}", names.join(", ")),
+        ],
+    )?;
+    Ok(true)
+}
+
+/// Git against the gist's remote, failing where it would otherwise wait for a password.
+fn git_remote(dir: Option<&Path>, args: &[&str]) -> Result<String> {
+    let args: Vec<&str> = GIT_CREDENTIALS.iter().chain(args).copied().collect();
+    context::run_with_env("git", &args, dir, &[("GIT_TERMINAL_PROMPT", "0")])
+}
+
+/// A temporary clone of a gist, removed on drop.
+struct Checkout(PathBuf);
+
+impl Checkout {
+    fn new(id: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("gh-arriba-gist-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        Self(dir)
+    }
+}
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 #[cfg(test)]
@@ -341,6 +496,7 @@ mod tests {
             &ctx(&server, false),
             UploadArgs {
                 files: vec![first, format!("{second}#Second")],
+                gist: None,
             },
         )
         .unwrap();
@@ -363,6 +519,7 @@ mod tests {
             &ctx(&server, true),
             UploadArgs {
                 files: vec![good, bad.clone()],
+                gist: None,
             },
         )
         .unwrap_err();
@@ -394,11 +551,156 @@ mod tests {
             &ctx(&server, true),
             UploadArgs {
                 files: vec![first, second],
+                gist: None,
             },
         )
         .unwrap_err();
 
         assert_eq!(err.to_string(), "Failed to upload one.png");
         post.assert();
+    }
+
+    #[test]
+    fn gist_id_takes_ids_and_urls() {
+        let id = "f64e2e0c0914615ddb3b677b62a8b9c0";
+        for arg in [
+            id.to_string(),
+            format!("https://gist.github.com/me/{id}"),
+            format!("https://gist.github.com/{id}/"),
+            format!("https://gist.github.com/{id}.git"),
+            format!("https://gist.github.com/me/{id}#file-graph-svg"),
+        ] {
+            assert_eq!(gist_id(&arg).unwrap(), id, "{arg}");
+        }
+        let err = |arg: &str| gist_id(arg).unwrap_err().to_string();
+        assert_eq!(err("me/a-b"), "me/a-b is not a gist ID or URL");
+        assert_eq!(
+            err("https://gist.github.com/"),
+            "https://gist.github.com/ is not a gist ID or URL"
+        );
+    }
+
+    #[test]
+    fn raw_urls_follow_the_latest_revision() {
+        let gist: Gist = serde_json::from_value(json!({
+            "id": "abc",
+            "files": {
+                "notes.md": { "raw_url": "https://gist.githubusercontent.com/me/abc/raw/0123abcd/notes.md" }
+            }
+        }))
+        .unwrap();
+        let base = raw_base(&gist).unwrap();
+        assert_eq!(
+            raw_url(&base, "graph.svg").unwrap(),
+            "https://gist.githubusercontent.com/me/abc/raw/graph.svg"
+        );
+        assert_eq!(
+            raw_url(&base, "a b#1.png").unwrap(),
+            "https://gist.githubusercontent.com/me/abc/raw/a%20b%231.png"
+        );
+    }
+
+    fn serve_gist(server: &mut ServerGuard, owner: &str) -> mockito::Mock {
+        let body = json!({
+            "id": "abc",
+            "owner": { "login": owner },
+            "git_push_url": "https://gist.github.com/abc.git",
+            "files": {
+                "notes.md": { "raw_url": "https://gist.githubusercontent.com/me/abc/raw/0123/notes.md" }
+            }
+        });
+        server
+            .mock("GET", "/gists/abc")
+            .with_body(body.to_string())
+            .create()
+    }
+
+    fn serve_viewer(server: &mut ServerGuard) -> mockito::Mock {
+        server
+            .mock("POST", "/graphql")
+            .with_body(json!({ "data": { "viewer": { "login": "me" } } }).to_string())
+            .create()
+    }
+
+    #[test]
+    fn to_gist_refuses_the_gists_of_others() {
+        let dir = Dir::new("gist-other");
+        let image = Image::from_arg(&dir.file("a.png", b"1")).unwrap();
+        let mut server = Server::new();
+        let gist = serve_gist(&mut server, "other");
+        let viewer = serve_viewer(&mut server);
+
+        let err = to_gist(&ctx(&server, false), "abc", &[image]).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Gist abc belongs to other, and only your own gists take uploads"
+        );
+        gist.assert();
+        viewer.assert();
+    }
+
+    #[test]
+    fn to_gist_refuses_two_images_of_one_name() {
+        let dir = Dir::new("gist-names");
+        fs::create_dir(dir.path("b")).unwrap();
+        let first = Image::from_arg(&dir.file("a.png", b"1")).unwrap();
+        let second = Image::from_arg(&dir.file("b/a.png", b"2")).unwrap();
+        let mut server = Server::new();
+        let any = server.mock("GET", Matcher::Any).expect(0).create();
+
+        let err = to_gist(&ctx(&server, false), "abc", &[first, second]).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Two images are named a.png, and a gist holds one file per name"
+        );
+        any.assert();
+    }
+
+    #[test]
+    fn commit_adds_images_the_gist_does_not_hold() {
+        let dir = Dir::new("gist-commit");
+        let git = |cwd: &str, args: &[&str]| git_in(Path::new(cwd), args).unwrap();
+        let configure = |cwd: &str| {
+            git(cwd, &["config", "user.name", "Test"]);
+            git(cwd, &["config", "user.email", "test@example.com"]);
+            git(cwd, &["config", "commit.gpgsign", "false"]);
+        };
+        let root = dir.path("");
+        let remote = dir.path("remote.git");
+        git(
+            &root,
+            &[
+                "init",
+                "--quiet",
+                "--bare",
+                "--initial-branch=main",
+                &remote,
+            ],
+        );
+        // A gist always holds a file.
+        let seed = dir.path("seed");
+        git(&root, &["init", "--quiet", "--initial-branch=main", &seed]);
+        configure(&seed);
+        fs::write(Path::new(&seed).join("notes.md"), "notes\n").unwrap();
+        git(&seed, &["add", "notes.md"]);
+        git(&seed, &["commit", "--quiet", "-m", "notes"]);
+        git(&seed, &["push", "--quiet", &remote, "main"]);
+        let clone = dir.path("clone");
+        git(&root, &["clone", "--quiet", &remote, &clone]);
+        configure(&clone);
+
+        let image = Image::from_arg(&dir.file("a.png", b"png")).unwrap();
+        assert!(commit(Path::new(&clone), &[image]).unwrap());
+        git(&clone, &["push", "--quiet", "origin", "HEAD"]);
+        assert_eq!(
+            git(&root, &["--git-dir", &remote, "show", "main:a.png"]),
+            "png"
+        );
+
+        // The same bytes again leave nothing to commit.
+        let image = Image::from_arg(&dir.path("a.png")).unwrap();
+        assert!(!commit(Path::new(&clone), &[image]).unwrap());
     }
 }
