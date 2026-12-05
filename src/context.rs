@@ -96,8 +96,18 @@ pub fn git_in(dir: &Path, args: &[&str]) -> Result<String> {
 
 /// Run `program` in `dir`, or the working directory, and return trimmed stdout.
 pub fn run(program: &str, args: &[&str], dir: Option<&Path>) -> Result<String> {
+    run_with_env(program, args, dir, &[])
+}
+
+/// [`run`] with `env` added to the program's environment.
+pub fn run_with_env(
+    program: &str,
+    args: &[&str],
+    dir: Option<&Path>,
+    env: &[(&str, &str)],
+) -> Result<String> {
     let mut cmd = Command::new(program);
-    cmd.args(args);
+    cmd.args(args).envs(env.iter().copied());
     if let Some(d) = dir {
         cmd.current_dir(d);
     }

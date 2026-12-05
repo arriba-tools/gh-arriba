@@ -117,10 +117,17 @@ gh arriba [options] <command>
 | Command | Description |
 |---------|-------------|
 | `upload <FILE[#ALT]>...` | Upload images for use inline in comments and print the markdown that shows them |
+| `upload --gist <ID\|URL> <FILE[#ALT]>...` | Push images into one of your gists and print the markdown that shows them |
 
 Each image is stored against the repository from `-R` or the working directory, which needs write
 access. PNG, JPEG, GIF, WebP, and SVG images up to 10 MiB are accepted. An upload cannot be undone,
 and GitHub Enterprise Server has no upload endpoint.
+
+An image stored against a private repository shows only to those who can read the repository. With
+`--gist`, the images are committed to the gist's git repository, replacing files of the same name,
+and linked by raw URLs that anyone with the gist's link can open. The raw URLs follow the gist's
+latest revision, so a later upload of the same name updates every page that shows it, after up to
+five minutes of caching.
 
 ### Workflows and releases
 

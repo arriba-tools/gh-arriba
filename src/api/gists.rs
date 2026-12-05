@@ -21,14 +21,25 @@ pub struct GistSummary {
 pub struct Gist {
     pub id: String,
     pub public: Option<bool>,
+    pub owner: Option<GistOwner>,
+    /// Remote of the gist's git repository.
+    pub git_push_url: Option<String>,
     /// Files by name, in name order.
     pub files: BTreeMap<String, Option<GistFile>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
+pub struct GistOwner {
+    pub login: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct GistFile {
     pub content: Option<String>,
+    /// The file at the gist's current revision, which its path names.
+    pub raw_url: Option<String>,
 }
 
 impl Gist {
