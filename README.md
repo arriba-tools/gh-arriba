@@ -102,6 +102,7 @@ gh arriba [options] <command>
 | `pr apply [PR]` | Apply reviewers' suggestion blocks to the working tree |
 | `pr dump [PR]` | Write the whole discussion as grep-friendly text |
 | `pr checks [PR]...` | Summarize state, mergeability, reviews, and checks, failing when a check failed |
+| `pr wait [PR]` | Wait until the PR is merged or closed or gets a review, or only some of those with `--for`, and print what happened |
 | `pr retry [PR]` | Rerun failed and cancelled checks on a PR, on all your PRs with `--mine`, or on every open PR with `--all` |
 | `pr failures [PR]` | Show failed checks with their failed steps and error lines, or `--grep` matches, saving full logs |
 | `pr rebase [PR]` | Rebase onto the base branch, signed locally or server-side with `--remote` |
@@ -111,6 +112,13 @@ gh arriba [options] <command>
 `PR` is a number, URL, `owner/repo#N`, or branch. It defaults to the PR for the current branch.
 `ID` in `pr reply` and `pr resolve` is a comment ID, a `#discussion_r` comment link, or a
 `PRRT_` thread ID.
+
+`pr wait` exits as `issue watch` does: 0 after printing what happened, 3 when nothing did before
+`--timeout`, and 4 when GitHub stayed out of reach for `--offline` minutes. A PR already merged or
+closed ends it at once, and a merge counts as a close. A review counts only when it arrives during
+the wait, and your own never does, replies to review threads included, as GitHub records each reply
+as a review. Both of its reads are conditional, so an unchanged PR costs nothing against the rate
+limit.
 
 ### Uploads
 
@@ -280,7 +288,7 @@ back. Pass `-R owner/repo` to clean one repo's threads.
 | 1 | It failed, as when a check or a job failed |
 | 2 | The arguments were wrong |
 | 3 | A wait reached its `--timeout` first |
-| 4 | GitHub stayed out of reach, from `issue watch` and `repo watch` |
+| 4 | GitHub stayed out of reach, from `issue watch`, `repo watch`, and `pr wait` |
 | 5 | A PR was merged or closed while `pr checks` waited on its checks |
 
 `pr checks --wait`, `pr checks --sha`, `run watch`, `run dispatch --watch`, and `release --watch`
@@ -378,6 +386,13 @@ command exits 1 when a check failed and 3 when `--timeout` passed with checks st
 
 Add `--notify` for a desktop notification per PR when the checks finish, fail with `--fail-fast`, or
 time out.
+
+Then wait for the PR to be merged or closed, or for someone else's review, printing what happened:
+
+```
+gh arriba pr wait
+gh arriba pr wait 42 --for merged
+```
 
 Download only the failed job logs from a run and search them:
 
