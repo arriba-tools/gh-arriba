@@ -1,7 +1,7 @@
 //! Waits on an issue for new comments, or on a repository for labelled issues, so a script or an
 //! agent can block until something needs it instead of polling by hand.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,7 +12,7 @@ use crate::api::{Client, Repo, encode_segment};
 use crate::cli::{IssueCommand, IssueWatchArgs};
 use crate::context::Ctx;
 use crate::wait::{
-    Filter, LOOKBACK, Outcome, Store, Wait, filter_flags, finish, poll_until, progress,
+    Feed, Filter, LOOKBACK, Outcome, Store, Wait, filter_flags, finish, poll_until, progress,
 };
 
 pub fn run(ctx: &Ctx, cmd: IssueCommand) -> Result<()> {
@@ -128,47 +128,6 @@ fn fresh(
         announced.insert(issue.number, now);
     }
     due
-}
-
-/// Reads a list endpoint again and again, for free while it has not changed.
-struct Feed<'a> {
-    client: &'a Client,
-    path: String,
-    etag: Option<String>,
-    last: Vec<Value>,
-}
-
-impl<'a> Feed<'a> {
-    fn new(client: &'a Client, path: String) -> Self {
-        Self {
-            client,
-            path,
-            etag: None,
-            last: Vec::new(),
-        }
-    }
-
-    /// The list as it is now.
-    fn read(&mut self) -> Result<&[Value]> {
-        let (body, etag) = self
-            .client
-            .get_if_changed(&self.path, self.etag.as_deref())?;
-        if let Some(body) = body {
-            let Value::Array(page) = body else {
-                bail!("Expected a JSON array from {}", self.path);
-            };
-            // A full page may have more behind it. Only the first page's tag is known, and a new
-            // item lands on a later page, so a paged list is read whole on every poll.
-            if page.len() >= 100 {
-                self.last = self.client.get_all(&self.path)?;
-                self.etag = None;
-            } else {
-                self.last = page;
-                self.etag = etag;
-            }
-        }
-        Ok(&self.last)
-    }
 }
 
 /// Wait for comments on issue `number` past the cursor in `state`.
@@ -523,41 +482,6 @@ mod tests {
         first.assert();
         unchanged.assert();
         changed.assert();
-    }
-
-    #[test]
-    fn a_paged_feed_is_read_whole_on_every_poll() {
-        let mut server = Server::new();
-        let page: Vec<Value> = (1..=100).map(|id| raw(id, "x")).collect();
-        let next = format!(
-            "<{}/repos/o/r/issues/1/comments?page=2>; rel=\"next\"",
-            server.url()
-        );
-        // Each read asks for the first page twice, once to see whether it changed and once to
-        // follow its pages. A stored tag would answer 304 here and hide the second page.
-        let first = server
-            .mock("GET", "/repos/o/r/issues/1/comments")
-            .match_query(Matcher::UrlEncoded("since".into(), "t".into()))
-            .match_header("if-none-match", Matcher::Missing)
-            .with_header("ETag", "\"a\"")
-            .with_header("link", &next)
-            .with_body(Value::Array(page).to_string())
-            .expect(4)
-            .create();
-        let second = server
-            .mock("GET", "/repos/o/r/issues/1/comments")
-            .match_query(Matcher::UrlEncoded("page".into(), "2".into()))
-            .with_body(json!([raw(101, "new")]).to_string())
-            .expect(2)
-            .create();
-        let client = Client::for_tests(&server.url());
-        let path = "repos/o/r/issues/1/comments?per_page=100&since=t".to_string();
-        let mut feed = Feed::new(&client, path);
-        assert_eq!(feed.read().unwrap().len(), 101);
-        assert_eq!(feed.etag, None);
-        assert_eq!(feed.read().unwrap().len(), 101);
-        first.assert();
-        second.assert();
     }
 
     #[test]
