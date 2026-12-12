@@ -104,6 +104,13 @@ pub enum PrCommand {
     /// Exits 1 when a check failed. With --wait or --sha, exits 3 when the timeout passes before
     /// the checks finish or the head arrives.
     Checks(ChecksArgs),
+    /// Wait until a PR is merged or closed or gets a review, then print what happened
+    ///
+    /// Exits 0 after printing what happened, 3 when nothing did before the timeout, and 4 when
+    /// GitHub stayed out of reach for --offline minutes. A PR already merged or closed ends the
+    /// wait at once, while a review counts only when it arrives during the wait. Your own reviews,
+    /// replies to review threads included, do not count.
+    Wait(PrWaitArgs),
     /// Rerun failed and cancelled checks on a PR, your PRs, or every open PR
     Retry(RetryArgs),
     /// Show failed checks with their failed steps and error lines
@@ -282,6 +289,41 @@ pub struct DumpArgs {
     /// Write to this file instead of stdout
     #[arg(short, long, value_name = "FILE")]
     pub out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct PrWaitArgs {
+    /// Number, URL, owner/repo#N, or branch (default: PR for the current branch)
+    #[arg(value_name = "PR")]
+    pub pr: Option<String>,
+
+    /// What ends the wait, comma-separated (default: all three)
+    #[arg(long = "for", value_name = "EVENT", value_enum, value_delimiter = ',')]
+    pub events: Vec<PrEvent>,
+
+    /// Seconds between polls
+    #[arg(long, value_name = "SECS", default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..))]
+    pub interval: u64,
+
+    /// Minutes to wait before giving up
+    #[arg(long, value_name = "MINS", default_value_t = 110)]
+    pub timeout: u64,
+
+    /// Minutes GitHub may stay out of reach before the wait gives up, polled meanwhile with a
+    /// pause that doubles from --interval up to 5 minutes
+    #[arg(long, value_name = "MINS", default_value_t = 15)]
+    pub offline: u64,
+}
+
+/// What `pr wait` waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum PrEvent {
+    /// The PR is merged
+    Merged,
+    /// The PR is closed, merged or not
+    Closed,
+    /// Someone else submits a review
+    Review,
 }
 
 #[derive(Args)]
@@ -1167,6 +1209,26 @@ mod tests {
         assert_eq!(
             parse(&["--all", "--mine"]),
             Err(clap::error::ErrorKind::ArgumentConflict)
+        );
+    }
+
+    #[test]
+    fn pr_wait_takes_its_events_comma_separated() {
+        let parse = |flags: &[&str]| {
+            let argv = ["gh-arriba", "pr", "wait", "7"].iter().chain(flags);
+            match Cli::try_parse_from(argv).map_err(|e| e.kind())?.command {
+                Command::Pr(PrCommand::Wait(args)) => Ok(args.events),
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(parse(&[]), Ok(vec![]));
+        assert_eq!(
+            parse(&["--for", "merged,review"]),
+            Ok(vec![PrEvent::Merged, PrEvent::Review])
+        );
+        assert_eq!(
+            parse(&["--for", "approved"]),
+            Err(clap::error::ErrorKind::InvalidValue)
         );
     }
 

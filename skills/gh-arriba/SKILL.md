@@ -39,6 +39,7 @@ print progress as it comes, and return the moment it is done.
 | One job of those runs | `gh arriba run watch --job "Export Check"` |
 | A workflow you dispatch | `gh arriba run dispatch build.yml --ref main --watch` |
 | A release | `gh arriba release --bump minor --yes --watch` |
+| A PR to be merged, closed, or reviewed | `gh arriba pr wait 42` |
 | A new comment on an issue or PR | `gh arriba issue watch 42` |
 | An open issue with a label | `gh arriba issue watch --label ready` |
 | Files landing on a branch | `gh arriba repo watch --path queue/` |
@@ -51,15 +52,15 @@ Every wait ends with one of these exit statuses:
 | 1 | A check or job failed, or the command itself failed | `gh arriba pr failures` |
 | 2 | Bad arguments | Fix the command |
 | 3 | The timeout passed first | Wait again, without dispatching again |
-| 4 | GitHub stayed out of reach, from `issue watch` and `repo watch` | Run it again later |
+| 4 | GitHub stayed out of reach, from `issue watch`, `repo watch`, and `pr wait` | Run it again later |
 | 5 | The PR was merged or closed while `pr checks` waited on it | Read the PR; nothing is left to wait for |
 
 - `pr checks` without `--wait` reports once and exits 0 while checks are still pending, so it is
   not a wait.
-- After status 3, run `pr checks`, `run watch`, `issue watch`, or `repo watch` again as it was.
-  Never run `run dispatch --watch` or `release --watch` again, since that starts a second run or
-  a second release. The first run is still going, so wait for it with `gh arriba run watch` and
-  the run URL the command printed.
+- After status 3, run `pr checks`, `pr wait`, `run watch`, `issue watch`, or `repo watch` again as
+  it was. Never run `run dispatch --watch` or `release --watch` again, since that starts a second
+  run or a second release. The first run is still going, so wait for it with `gh arriba run watch`
+  and the run URL the command printed.
 - A failed check or job exits 1 even when the timeout passes with others still going.
 - `--sha HEAD` first waits for GitHub to see the push, so the checks are the new commit's. It
   replaces the sleep after `git push`, and takes a single PR.
@@ -68,10 +69,15 @@ Every wait ends with one of these exit statuses:
   `#N merged` or `#N closed`, so a merge made while you wait ends the wait at the next poll. A PR
   already merged when the wait starts is waited on until its checks finish.
 - `--timeout` is in minutes: 30 for `pr checks`, 60 for `run watch` and `run dispatch --watch`,
-  110 for `issue watch` and `repo watch`. `release --watch` waits 60 and takes no `--timeout`.
+  110 for `issue watch`, `repo watch`, and `pr wait`. `release --watch` waits 60 and takes no
+  `--timeout`.
   `--interval` is the seconds between polls.
 - When your shell tool stops a command before its timeout, run the wait as a background task and
   go on when it exits, or pass a `--timeout` under the limit and run it again on status 3.
+- `pr wait` ends when the PR is merged or closed or someone else submits a review, and
+  `--for merged,closed,review` picks some of those. A PR already merged or closed ends it at once,
+  and a review counts only when it arrives during the wait. After CI passes, it is how to wait for
+  the user to merge.
 - `issue watch` reads the conversation comments of an issue or PR. Inline review comments are in
   `pr threads`.
 - `issue watch` and `repo watch` take `--match` and `--not-match` regexes. With `--state KEY` they
