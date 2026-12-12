@@ -281,10 +281,17 @@ back. Pass `-R owner/repo` to clean one repo's threads.
 | 2 | The arguments were wrong |
 | 3 | A wait reached its `--timeout` first |
 | 4 | GitHub stayed out of reach, from `issue watch` and `repo watch` |
+| 5 | A PR was merged or closed while `pr checks` waited on its checks |
 
 `pr checks --wait`, `pr checks --sha`, `run watch`, `run dispatch --watch`, and `release --watch`
 exit 3 on a timeout, so a script can tell a wait that ran out of time from a failed check. A check
 or job that failed before the timeout still exits 1.
+
+`pr checks --wait` stops waiting on a PR that is merged or closed while it waits, and prints
+`#N merged` or `#N closed`. It exits 5 when that PR had checks pending at the time. A PR already
+merged or closed when the wait starts is waited on like any other, so its last checks can still
+be followed. `--sha` exits 5 at once when the PR is merged or closed at another head, since the
+head no longer moves.
 
 ## Examples
 

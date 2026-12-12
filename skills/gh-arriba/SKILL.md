@@ -52,6 +52,7 @@ Every wait ends with one of these exit statuses:
 | 2 | Bad arguments | Fix the command |
 | 3 | The timeout passed first | Wait again, without dispatching again |
 | 4 | GitHub stayed out of reach, from `issue watch` and `repo watch` | Run it again later |
+| 5 | The PR was merged or closed while `pr checks` waited on it | Read the PR; nothing is left to wait for |
 
 - `pr checks` without `--wait` reports once and exits 0 while checks are still pending, so it is
   not a wait.
@@ -63,6 +64,9 @@ Every wait ends with one of these exit statuses:
 - `--sha HEAD` first waits for GitHub to see the push, so the checks are the new commit's. It
   replaces the sleep after `git push`, and takes a single PR.
 - `--fail-fast` returns at the first failed check instead of waiting for the rest.
+- `pr checks --wait` stops waiting on a PR that is merged or closed while it waits, printing
+  `#N merged` or `#N closed`, so a merge made while you wait ends the wait at the next poll. A PR
+  already merged when the wait starts is waited on until its checks finish.
 - `--timeout` is in minutes: 30 for `pr checks`, 60 for `run watch` and `run dispatch --watch`,
   110 for `issue watch` and `repo watch`. `release --watch` waits 60 and takes no `--timeout`.
   `--interval` is the seconds between polls.

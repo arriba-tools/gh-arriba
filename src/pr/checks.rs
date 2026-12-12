@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::api::pulls::{self, CheckRun, StatusContext, StatusFields};
@@ -10,7 +11,7 @@ use crate::context::{Ctx, git};
 use crate::notify::{self, Note};
 use crate::output;
 use crate::pr::rollup::latest;
-use crate::wait::TimedOut;
+use crate::wait::{Ended, TimedOut};
 
 /// Outcome of one check, folding check-run conclusions and commit-status states together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -296,21 +297,31 @@ struct Seen {
     done: HashSet<String>,
 }
 
-/// Poll until every PR has settled, printing checks as they complete.
+/// Poll until every PR has settled or was merged or closed during the wait, printing checks as
+/// they complete.
 fn wait(ctx: &Ctx, prs: &[PrRef], args: &ChecksArgs, deadline: Instant) -> Result<()> {
     let mut seen: Vec<Option<Seen>> = prs.iter().map(|_| None).collect();
+    // Whether each PR was open at the first poll. A PR already merged or closed then is waited on
+    // like any other, as its checks are what the caller asked about.
+    let mut was_open: Option<Vec<bool>> = None;
+    // The PRs merged or closed during the wait, by index, with their checks pending at that poll.
+    let mut gone: BTreeMap<usize, usize> = BTreeMap::new();
     loop {
         let statuses = fetch_all(&ctx.client, prs)?;
+        let open = was_open.get_or_insert_with(|| statuses.iter().map(|s| !ended(s)).collect());
         let full_ref = spans_repos(&statuses);
         let mut settled = true;
-        for (status, seen) in statuses.iter().zip(seen.iter_mut()) {
-            for line in progress(status, seen, full_ref, prs.len() > 1) {
-                // With --json, stdout carries only the final document.
-                if ctx.json {
-                    eprintln!("{line}");
-                } else {
-                    println!("{line}");
+        for (i, (status, seen)) in statuses.iter().zip(seen.iter_mut()).enumerate() {
+            // A PR merged or closed under the wait holds nothing up, whatever its checks still do.
+            if open[i] && ended(status) {
+                if let Entry::Vacant(e) = gone.entry(i) {
+                    e.insert(status.counts.pending);
+                    say(ctx, &format!("{} {}", id(status, full_ref), status.state));
                 }
+                continue;
+            }
+            for line in progress(status, seen, full_ref, prs.len() > 1) {
+                say(ctx, &line);
             }
             let since = seen.as_ref().map_or_else(Instant::now, |s| s.since);
             settled &= is_settled(status, since.elapsed());
@@ -320,15 +331,22 @@ fn wait(ctx: &Ctx, prs: &[PrRef], args: &ChecksArgs, deadline: Instant) -> Resul
         let done = settled || (args.fail_fast && failed);
         let timed_out = !done && Instant::now() >= deadline;
         if args.notify && (done || timed_out) {
-            statuses.iter().for_each(|s| notify::send(&note(s)));
+            for (i, s) in statuses.iter().enumerate() {
+                notify::send(&note(s, gone.contains_key(&i)));
+            }
         }
         if done {
-            return report(ctx, &statuses);
+            print_statuses(ctx, &statuses)?;
+            fail_on_failures(&statuses)?;
+            return fail_on_ended(&statuses, &gone);
         }
         if timed_out {
             print_statuses(ctx, &statuses)?;
             fail_on_failures(&statuses)?;
-            let pending: usize = statuses.iter().map(|s| s.counts.pending).sum();
+            let pending: usize = (statuses.iter().enumerate())
+                .filter(|(i, _)| !gone.contains_key(i))
+                .map(|(_, s)| s.counts.pending)
+                .sum();
             return Err(TimedOut(format!(
                 "Timed out after {} minutes with {pending} checks pending",
                 args.timeout
@@ -339,10 +357,59 @@ fn wait(ctx: &Ctx, prs: &[PrRef], args: &ChecksArgs, deadline: Instant) -> Resul
     }
 }
 
-/// The notification for a PR when the wait ends, naming failed or still pending checks.
-fn note(status: &PrStatus) -> Note {
+/// A progress line, on stderr with --json, where stdout carries only the final document.
+fn say(ctx: &Ctx, line: &str) {
+    if ctx.json {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
+    }
+}
+
+/// Whether the PR is merged or closed.
+fn ended(status: &PrStatus) -> bool {
+    matches!(status.state.as_str(), "merged" | "closed")
+}
+
+/// `#N`, or `owner/repo#N` when the PRs span repositories.
+fn id(status: &PrStatus, full_ref: bool) -> String {
+    if full_ref {
+        format!("{}#{}", status.repo, status.number)
+    } else {
+        format!("#{}", status.number)
+    }
+}
+
+/// Fail with `Ended` when a PR was merged or closed during the wait with checks pending at that
+/// poll (gone, by index), so a caller can tell it from checks that passed.
+fn fail_on_ended(statuses: &[PrStatus], gone: &BTreeMap<usize, usize>) -> Result<()> {
+    let full_ref = spans_repos(statuses);
+    let cut: Vec<String> = gone
+        .iter()
+        .filter(|&(_, &n)| n > 0)
+        .map(|(&i, &n)| {
+            let s = &statuses[i];
+            format!(
+                "{} {} with {n} {} pending",
+                id(s, full_ref),
+                s.state,
+                plural(n)
+            )
+        })
+        .collect();
+    if cut.is_empty() {
+        return Ok(());
+    }
+    Err(Ended(cut.join("; ")).into())
+}
+
+/// The notification for a PR when the wait ends: merged or closed when it ended during the wait,
+/// else its failed or still pending checks.
+fn note(status: &PrStatus, ended: bool) -> Note {
     let c = &status.counts;
-    let outcome = if c.fail > 0 {
+    let outcome = if ended {
+        status.state.clone()
+    } else if c.fail > 0 {
         format!("{} {} failed", c.fail, plural(c.fail))
     } else if c.pending > 0 {
         format!("{} {} pending", c.pending, plural(c.pending))
@@ -376,6 +443,13 @@ fn await_head(
             return Ok(status);
         }
         let head: String = status.head_oid.chars().take(8).collect();
+        // The head no longer moves, however the PR stood when the wait started.
+        if ended(&status) {
+            if args.notify {
+                notify::send(&note(&status, true));
+            }
+            return Err(Ended(format!("{pr} {} at {head}, not {short}", status.state)).into());
+        }
         if Instant::now() >= deadline {
             return Err(TimedOut(format!(
                 "{pr} head is still {head} after {} minutes, not {short}",
@@ -385,11 +459,7 @@ fn await_head(
         }
         if !announced {
             let line = format!("#{} head is {head}, waiting for {short}", pr.number);
-            if ctx.json {
-                eprintln!("{line}");
-            } else {
-                println!("{line}");
-            }
+            say(ctx, &line);
             announced = true;
         }
         std::thread::sleep(Duration::from_secs(args.interval));
@@ -416,11 +486,7 @@ fn as_sha(s: &str) -> Option<String> {
 /// Lines for checks that completed since the last poll. The first poll of a head only notes
 /// what is already done, and says how much is left.
 fn progress(status: &PrStatus, seen: &mut Option<Seen>, full_ref: bool, tag: bool) -> Vec<String> {
-    let id = if full_ref {
-        format!("{}#{}", status.repo, status.number)
-    } else {
-        format!("#{}", status.number)
-    };
+    let id = id(status, full_ref);
     // A lone PR's completions need no prefix, several PRs' do.
     let tag = if tag { format!("{id} ") } else { String::new() };
     let done: HashSet<String> = status
@@ -477,6 +543,7 @@ fn is_settled(status: &PrStatus, waited: Duration) -> bool {
 mod tests {
     use super::*;
     use crate::api::Repo;
+    use crate::wait::exit_status;
     use mockito::{Matcher, Mock, Server};
     use serde_json::{Value, json};
 
@@ -489,9 +556,21 @@ mod tests {
         }
     }
 
-    /// The rollup query for PR `owner/name#number`, with `nodes` as its checks.
+    /// The rollup query for PR `owner/name#number`, open, with `nodes` as its checks.
     fn mock_rollup(server: &mut Server, owner: &str, number: u64, nodes: Vec<Value>) -> Mock {
+        mock_rollup_in(server, owner, number, "OPEN", nodes)
+    }
+
+    /// The same in GitHub's `state`: OPEN, CLOSED, or MERGED.
+    fn mock_rollup_in(
+        server: &mut Server,
+        owner: &str,
+        number: u64,
+        state: &str,
+        nodes: Vec<Value>,
+    ) -> Mock {
         let mut pr = header();
+        pr["state"] = json!(state);
         pr["last"] = json!({"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
             "pageInfo": {"hasNextPage": false}, "nodes": nodes
         }}}}]});
@@ -592,7 +671,6 @@ mod tests {
 
     #[test]
     fn a_timeout_exits_apart_from_a_failed_check() {
-        use crate::wait::exit_status;
         let mut server = Server::new();
         mock_rollup(
             &mut server,
@@ -651,6 +729,146 @@ mod tests {
         assert_eq!(err, "1 check failed");
         let titles: Vec<String> = crate::notify::sent().into_iter().map(|n| n.title).collect();
         assert_eq!(titles, ["o/r#1: 1 check failed", "o/r#2: checks passed"]);
+    }
+
+    fn queued() -> Vec<Value> {
+        vec![run_node("Ubuntu", "Build", "QUEUED", None)]
+    }
+
+    /// PR `o/r#number` read as `states` on successive polls, each with its checks, and as the last
+    /// one from then on.
+    fn polls(server: &mut Server, number: u64, states: Vec<(&str, Vec<Value>)>) -> Vec<Mock> {
+        let last = states.len() - 1;
+        let to_mock = |(n, (state, nodes)): (usize, (&str, Vec<Value>))| {
+            let m = mock_rollup_in(server, "o", number, state, nodes);
+            if n < last { m.expect(1) } else { m }
+        };
+        states.into_iter().enumerate().map(to_mock).collect()
+    }
+
+    fn waiting(prs: &[&str]) -> ChecksArgs {
+        ChecksArgs {
+            wait: true,
+            interval: 0,
+            timeout: 30,
+            ..args(prs)
+        }
+    }
+
+    #[test]
+    fn wait_ends_when_the_pr_is_merged() {
+        let mut server = Server::new();
+        let ms = polls(
+            &mut server,
+            1,
+            vec![("OPEN", queued()), ("MERGED", queued())],
+        );
+        let a = ChecksArgs {
+            notify: true,
+            ..waiting(&["1"])
+        };
+        let err = run(&ctx(&server, true), a).unwrap_err();
+        assert_eq!(err.to_string(), "#1 merged with 1 check pending");
+        assert_eq!(exit_status(&err), 5);
+        let titles: Vec<String> = crate::notify::sent().into_iter().map(|n| n.title).collect();
+        assert_eq!(titles, ["o/r#1: merged"]);
+        // Ended at the poll that saw the merge, though the check was still queued.
+        ms.iter().for_each(Mock::assert);
+    }
+
+    #[test]
+    fn a_pr_closed_with_its_checks_done_passes() {
+        let mut server = Server::new();
+        polls(
+            &mut server,
+            1,
+            vec![("OPEN", queued()), ("CLOSED", passing())],
+        );
+        run(&ctx(&server, false), waiting(&["1"])).unwrap();
+    }
+
+    /// Control: a PR merged before the wait starts is waited on like any other, so a check still
+    /// queued runs the wait to its timeout, and its notification tells of its checks.
+    #[test]
+    fn a_pr_merged_before_the_wait_follows_its_checks() {
+        let mut server = Server::new();
+        mock_rollup_in(&mut server, "o", 1, "MERGED", queued());
+        let a = ChecksArgs {
+            notify: true,
+            timeout: 0,
+            ..waiting(&["1"])
+        };
+        assert_eq!(exit_status(&run(&ctx(&server, true), a).unwrap_err()), 3);
+        let titles: Vec<String> = crate::notify::sent().into_iter().map(|n| n.title).collect();
+        assert_eq!(titles, ["o/r#1: 1 check pending"]);
+        // and once its checks pass, the wait passes too
+        mock_rollup_in(&mut server, "o", 2, "MERGED", passing());
+        run(&ctx(&server, true), waiting(&["2"])).unwrap();
+    }
+
+    #[test]
+    fn a_merged_pr_ends_only_its_own_wait() {
+        let mut server = Server::new();
+        polls(
+            &mut server,
+            1,
+            vec![("OPEN", queued()), ("MERGED", queued())],
+        );
+        mock_rollup(&mut server, "o", 2, passing());
+        let err = run(&ctx(&server, true), waiting(&["1", "2"])).unwrap_err();
+        assert_eq!(err.to_string(), "#1 merged with 1 check pending");
+        assert_eq!(exit_status(&err), 5);
+        // Control: with the other PR still pending, the wait goes on to its timeout.
+        let mut server = Server::new();
+        polls(
+            &mut server,
+            1,
+            vec![("OPEN", queued()), ("MERGED", queued())],
+        );
+        mock_rollup(&mut server, "o", 3, queued());
+        let a = ChecksArgs {
+            timeout: 0,
+            ..waiting(&["1", "3"])
+        };
+        assert_eq!(exit_status(&run(&ctx(&server, true), a).unwrap_err()), 3);
+    }
+
+    /// The exit status counts the checks pending when the PR ended, not when the wait did: here
+    /// PR 1's check passes while PR 2's keeps the wait going.
+    #[test]
+    fn the_exit_keeps_the_checks_pending_at_the_merge() {
+        let mut server = Server::new();
+        let one = vec![
+            ("OPEN", queued()),
+            ("MERGED", queued()),
+            ("MERGED", passing()),
+        ];
+        polls(&mut server, 1, one);
+        polls(
+            &mut server,
+            2,
+            vec![("OPEN", queued()), ("OPEN", queued()), ("OPEN", passing())],
+        );
+        let err = run(&ctx(&server, true), waiting(&["1", "2"])).unwrap_err();
+        assert_eq!(err.to_string(), "#1 merged with 1 check pending");
+        assert_eq!(exit_status(&err), 5);
+    }
+
+    #[test]
+    fn sha_stops_on_a_merged_pr() {
+        let mut server = Server::new();
+        let m = mock_rollup_in(&mut server, "o", 1, "MERGED", passing());
+        let a = ChecksArgs {
+            sha: Some("ffff0000".into()),
+            notify: true,
+            ..waiting(&["1"])
+        };
+        let err = run(&ctx(&server, true), a).unwrap_err();
+        assert_eq!(err.to_string(), "o/r#1 merged at 1a2b3c4d, not ffff0000");
+        assert_eq!(exit_status(&err), 5);
+        let titles: Vec<String> = crate::notify::sent().into_iter().map(|n| n.title).collect();
+        assert_eq!(titles, ["o/r#1: merged"]);
+        m.assert();
     }
 
     #[test]
