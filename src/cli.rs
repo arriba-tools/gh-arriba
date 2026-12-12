@@ -290,7 +290,8 @@ pub struct ChecksArgs {
     #[arg(value_name = "PR")]
     pub prs: Vec<String>,
 
-    /// Poll until no check is pending, printing each check as it completes
+    /// Poll until no check is pending or the PR is merged or closed meanwhile, printing each check
+    /// as it completes
     #[arg(long)]
     pub wait: bool,
 

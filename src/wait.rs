@@ -18,6 +18,8 @@ use crate::output;
 pub const EXIT_TIMED_OUT: u8 = 3;
 /// Exit status when GitHub stayed out of reach.
 const EXIT_UNREACHABLE: u8 = 4;
+/// Exit status when a PR was merged or closed while its checks were still pending.
+pub const EXIT_ENDED: u8 = 5;
 
 /// A wait that reached its timeout, which exits with EXIT_TIMED_OUT so a caller can tell it from
 /// a wait that found a failure.
@@ -32,10 +34,25 @@ impl std::fmt::Display for TimedOut {
 
 impl std::error::Error for TimedOut {}
 
+/// A wait whose PR was merged or closed before its checks finished, which exits with EXIT_ENDED
+/// so a caller can tell it from checks that passed.
+#[derive(Debug)]
+pub struct Ended(pub String);
+
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Ended {}
+
 /// The exit status for the error that ended a command.
 pub fn exit_status(error: &anyhow::Error) -> u8 {
     if error.downcast_ref::<TimedOut>().is_some() {
         EXIT_TIMED_OUT
+    } else if error.downcast_ref::<Ended>().is_some() {
+        EXIT_ENDED
     } else {
         1
     }
@@ -533,6 +550,8 @@ mod tests {
         // Context added on the way up keeps the status.
         assert_eq!(exit_status(&timed_out.context("Release run 9")), 3);
         assert_eq!(exit_status(&anyhow::anyhow!("1 check failed")), 1);
+        let ended = anyhow::Error::new(Ended("#7 merged with 2 checks pending".into()));
+        assert_eq!(exit_status(&ended.context("PR 7")), 5);
     }
 
     #[test]
