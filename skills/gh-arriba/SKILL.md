@@ -113,7 +113,10 @@ gh arriba pr reply 2468013579 "Fixed in abc123." --resolve
 gh arriba pr resolve PRRT_kwDO... 2468013580    # thread or comment IDs, --undo to reopen
 gh arriba pr apply --dry-run                    # reviewers' suggestion blocks as edits
 gh arriba pr dump 123 -o /tmp/pr-123.txt        # whole discussion as grep-friendly text
+gh arriba pr dump 123 --artifacts               # include Markdown reports and links to HTML reports
 ```
+
+Check each artifact's commit before relying on it. Only `head` matches the current PR head.
 
 `pr threads` also takes `--author LOGIN`, `--resolved`, and `--outdated`. `pr comment show` and
 `pr comment edit` take a comment's URL or ID, and edit replaces the body of one you posted.
