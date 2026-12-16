@@ -423,7 +423,7 @@ mod tests {
             )
             .create();
         server
-            .mock("GET", "/repos/o/r/commits/abc/status")
+            .mock("GET", "/repos/o/r/commits/abc/status?per_page=100")
             .with_body(
                 r#"{"statuses": [
                     {"context": "ci/jenkins", "state": "error"},
