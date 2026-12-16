@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::api::{Client, PrRef, Repo};
 
+mod artifacts;
 mod branch;
 mod comments;
 mod heads;
@@ -17,6 +18,7 @@ mod pending;
 mod rollup;
 mod threads;
 
+pub use artifacts::{Artifact, artifacts};
 pub use branch::{behind_by, file_at, rebase_branch};
 pub use comments::{
     RestComment, edit_issue_comment, edit_review, edit_review_comment, find_issue_comment,

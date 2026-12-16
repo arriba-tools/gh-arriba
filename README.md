@@ -100,7 +100,7 @@ gh arriba [options] <command>
 | `pr review submit [PR]` | Submit your pending review as comment, approve, or request changes |
 | `pr review discard [PR]` | Delete your pending review |
 | `pr apply [PR]` | Apply reviewers' suggestion blocks to the working tree |
-| `pr dump [PR]` | Write the whole discussion as grep-friendly text |
+| `pr dump [PR]` | Write the discussion as grep-friendly text, including PR reports with `--artifacts` |
 | `pr checks [PR]...` | Summarize state, mergeability, reviews, and checks, failing when a check failed |
 | `pr wait [PR]` | Wait until the PR is merged or closed or gets a review, or only some of those with `--for`, and print what happened |
 | `pr retry [PR]` | Rerun failed and cancelled checks on a PR, on all your PRs with `--mine`, or on every open PR with `--all` |
@@ -374,6 +374,17 @@ gh arriba pr retry owner/repo --all
 ```
 
 Runs on `main` or from a schedule belong to no PR, so `pr retry` leaves them alone.
+
+Include the latest version of each [PR artifact](https://docs.github.com/en/pull-requests/reference/pull-request-artifacts)
+in the discussion, ordered by update time.
+
+```
+gh arriba pr dump 42 --artifacts
+```
+
+Both text and JSON label reports by commit (`head`, `other`, or `unassociated`). Markdown appears
+inline. HTML reports link to GitHub, and Markdown that matches a review links to that review.
+These reports live on the PR's Artifacts tab. For workflow files, use `run artifacts --pr 42`.
 
 Wait for CI after pushing, printing each check as it finishes and failing if any check fails:
 

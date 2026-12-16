@@ -286,6 +286,10 @@ pub struct DumpArgs {
     /// Number, URL, or branch (default: PR for the current branch)
     pub pr: Option<String>,
 
+    /// Include PR artifacts, linking HTML reports and duplicate review bodies
+    #[arg(long)]
+    pub artifacts: bool,
+
     /// Write to this file instead of stdout
     #[arg(short, long, value_name = "FILE")]
     pub out: Option<PathBuf>,

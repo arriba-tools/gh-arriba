@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::api::pulls::{
-    self, IssueComment, PrInfo, Review, Thread, fetch_pr, fetch_threads, user_login,
+    self, Artifact, IssueComment, PrInfo, Review, Thread, fetch_pr, fetch_threads, user_login,
 };
 use crate::cli::DumpArgs;
 use crate::context::Ctx;
@@ -20,7 +20,12 @@ pub fn run(ctx: &Ctx, args: DumpArgs) -> Result<()> {
     let reviews = pulls::reviews(&ctx.client, &pr)?;
     let threads = fetch_threads(&ctx.client, &pr)?.threads;
 
-    let items = collect(&comments, &reviews, threads)?;
+    let artifacts = if args.artifacts {
+        pulls::artifacts(&ctx.client, &pr)?
+    } else {
+        Vec::new()
+    };
+    let items = collect(&info, &comments, &reviews, threads, artifacts)?;
 
     let text = if ctx.json {
         serde_json::to_string_pretty(&json!({ "pr": info, "items": items }))? + "\n"
@@ -61,21 +66,72 @@ enum Item {
         #[serde(flatten)]
         thread: Thread,
     },
+    Artifact {
+        at: DateTime<Utc>,
+        author: String,
+        number: u64,
+        name: String,
+        #[serde(rename = "type")]
+        format: String,
+        url: String,
+        commit_oid: Option<String>,
+        association: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        review_url: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+    },
 }
 
 impl Item {
+    fn artifact(a: Artifact, pr: &PrInfo, items: &[Item]) -> Self {
+        let association = match a.commit_oid.as_deref() {
+            None => "unassociated",
+            Some(oid) if oid == pr.head_oid => "head",
+            Some(_) => "other",
+        };
+        // Copilot can publish the same Markdown in a review and an artifact.
+        let mut body = (a.kind == "generic").then(|| text(&a.body));
+        let review_url = body.as_ref().and_then(|b| {
+            items.iter().find_map(|item| match item {
+                Item::Review { url, body, .. } if body == b => Some(url.clone()),
+                _ => None,
+            })
+        });
+        if review_url.is_some() {
+            body = None;
+        }
+        Self::Artifact {
+            at: a.updated_at,
+            author: user_login(a.creator.as_ref()),
+            number: a.number,
+            name: a.name,
+            format: a.kind,
+            url: format!("{}/artifacts/{}", pr.url, a.number),
+            commit_oid: a.commit_oid,
+            association,
+            review_url,
+            body,
+        }
+    }
+
     fn at(&self) -> DateTime<Utc> {
         match self {
-            Item::Comment { at, .. } | Item::Review { at, .. } | Item::Thread { at, .. } => *at,
+            Item::Comment { at, .. }
+            | Item::Review { at, .. }
+            | Item::Thread { at, .. }
+            | Item::Artifact { at, .. } => *at,
         }
     }
 }
 
-/// Merge issue comments, reviews, and review threads into one chronological list.
+/// Collect the public discussion, leaving out drafts and empty wrapper reviews.
 fn collect(
+    pr: &PrInfo,
     comments: &[IssueComment],
     reviews: &[Review],
     threads: Vec<Thread>,
+    artifacts: Vec<Artifact>,
 ) -> Result<Vec<Item>> {
     let mut items = Vec::new();
     for c in comments {
@@ -118,6 +174,9 @@ fn collect(
             state: state.to_string(),
             thread: t,
         });
+    }
+    for artifact in artifacts {
+        items.push(Item::artifact(artifact, pr, &items));
     }
     items.sort_by_key(Item::at);
     Ok(items)
@@ -173,6 +232,34 @@ fn render(pr: &PrInfo, items: &[Item]) -> String {
                     &format!("{} {author} {state}  {url}", stamp(at)),
                 );
                 body(&mut out, b);
+            }
+            Item::Artifact {
+                at,
+                author,
+                name,
+                format,
+                url,
+                association,
+                commit_oid,
+                review_url,
+                body: b,
+                ..
+            } => {
+                let commit = match commit_oid {
+                    Some(oid) => format!("{association} {oid:.12}"),
+                    None => association.to_string(),
+                };
+                line(
+                    &mut out,
+                    "artifact ",
+                    &format!("{} {author}  {name} ({format}, {commit})  {url}", stamp(at)),
+                );
+                if let Some(review) = review_url {
+                    line(&mut out, "", &format!("same as review {review}"));
+                }
+                if let Some(b) = b {
+                    body(&mut out, b);
+                }
             }
             Item::Thread { state, thread, .. } => {
                 line(
@@ -240,7 +327,8 @@ mod tests {
                 json!({"data": {"repository": {"pullRequest": {
                     "id": "PR_7", "number": 7, "title": "Fix it", "url": "u", "state": "OPEN",
                     "isDraft": true, "body": "Why.", "createdAt": "2026-01-01T00:00:00Z",
-                    "author": {"login": "alice"}, "baseRefName": "main", "headRefName": "fix"
+                    "author": {"login": "alice"}, "baseRefName": "main", "headRefName": "fix",
+                    "headRefOid": "abc"
                 }}}})
                 .to_string(),
             )
@@ -291,6 +379,7 @@ mod tests {
         mock_pr(&mut server);
         let path = out_path("text");
         let args = DumpArgs {
+            artifacts: false,
             pr: Some("7".into()),
             out: Some(path.clone()),
         };
@@ -319,6 +408,7 @@ review  2026-01-04T00:00:00Z bob CHANGES_REQUESTED  r
         mock_pr(&mut server);
         let path = out_path("json");
         let args = DumpArgs {
+            artifacts: false,
             pr: Some("o/r#7".into()),
             out: Some(path.clone()),
         };
@@ -339,17 +429,78 @@ review  2026-01-04T00:00:00Z bob CHANGES_REQUESTED  r
     }
 
     #[test]
+    fn dump_includes_latest_artifacts_without_html_or_repeated_reviews() {
+        let mut server = Server::new();
+        mock_pr(&mut server);
+        let first = server
+            .mock(
+                "GET",
+                "/repos/o/r/pulls/7/artifacts?commit_oid=all&per_page=100",
+            )
+            .with_header("Link", &format!("<{}/page2>; rel=\"next\"", server.url()))
+            .with_body(
+                json!([{
+                    "number": 1, "name": "Review", "type": "generic", "body": "No.",
+                    "updated_at": "2026-01-05T00:00:00Z", "commit_oid": null
+                }])
+                .to_string(),
+            )
+            .expect(2)
+            .create();
+        let next = server.mock("GET", "/page2")
+            .with_body(json!([{
+                "number": 2, "name": "Tour", "type": "embedded_html", "body": "<html>large</html>",
+                "updated_at": "2026-01-01T01:00:00Z", "commit_oid": "def"
+            }, {
+                "number": 3, "name": "Notes", "type": "generic", "body": "One\r\nTwo",
+                "updated_at": "2026-01-03T01:00:00Z", "creator": {"login": "sam"}, "commit_oid": "abc"
+            }]).to_string())
+            .expect(2)
+            .create();
+        let path = out_path("artifacts");
+        let dump = |json| {
+            let args = DumpArgs {
+                pr: Some("7".into()),
+                out: Some(path.clone()),
+                artifacts: true,
+            };
+            run(&ctx(&server, json), args).unwrap();
+            std::fs::read_to_string(&path).unwrap()
+        };
+        let written = dump(false);
+        assert!(written.contains("Tour (embedded_html, other def)  u/artifacts/2"));
+        assert!(written.contains("sam  Notes (generic, head abc)"));
+        assert!(written.contains("same as review r"));
+        assert_eq!(written.matches("No.").count(), 1);
+        assert!(!written.contains("<html>"));
+        let json: Value = serde_json::from_str(&dump(true)).unwrap();
+        let items = &json["items"];
+        assert_eq!(items[0]["kind"], "artifact");
+        assert_eq!(items[0]["association"], "other");
+        assert!(items[0].get("body").is_none());
+        assert_eq!(items[3]["body"], "One\nTwo");
+        assert_eq!(items[5]["association"], "unassociated");
+        assert_eq!(items[5]["review_url"], "r");
+        assert!(items[5].get("body").is_none());
+        first.assert();
+        next.assert();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn dump_to_stdout_and_unwritable_paths() {
         let mut server = Server::new();
         mock_pr(&mut server);
         let c = ctx(&server, false);
         let args = DumpArgs {
+            artifacts: false,
             pr: Some("7".into()),
             out: None,
         };
         run(&c, args).unwrap();
         let dir = std::env::temp_dir();
         let args = DumpArgs {
+            artifacts: false,
             pr: Some("7".into()),
             out: Some(dir.clone()),
         };
@@ -360,7 +511,7 @@ review  2026-01-04T00:00:00Z bob CHANGES_REQUESTED  r
     #[test]
     fn submitted_reviews_need_a_time() {
         let reviews = vec![json!({"id": 1, "state": "APPROVED", "body": ""})];
-        let err = collect(&[], &parse(reviews), vec![]).unwrap_err();
+        let err = collect(&info(), &[], &parse(reviews), vec![], vec![]).unwrap_err();
         assert_eq!(err.to_string(), "submitted_at missing");
     }
 
@@ -426,13 +577,21 @@ review  2026-01-04T00:00:00Z bob CHANGES_REQUESTED  r
                    "state": "APPROVED", "html_url": "r2", "body": ""}),
             json!({"user": {"login": "me"}, "state": "PENDING", "html_url": "r3", "body": "x"}),
         ];
-        let items = collect(&parse(comments), &parse(reviews), vec![thread()]).unwrap();
+        let items = collect(
+            &info(),
+            &parse(comments),
+            &parse(reviews),
+            vec![thread()],
+            vec![],
+        )
+        .unwrap();
         let kinds: Vec<&str> = items
             .iter()
             .map(|i| match i {
                 Item::Comment { .. } => "comment",
                 Item::Review { .. } => "review",
                 Item::Thread { .. } => "thread",
+                Item::Artifact { .. } => "artifact",
             })
             .collect();
         assert_eq!(kinds, ["thread", "comment", "review"]);
@@ -444,7 +603,7 @@ review  2026-01-04T00:00:00Z bob CHANGES_REQUESTED  r
             "user": {"login": "carol"}, "created_at": "2026-01-03T00:00:00Z",
             "html_url": "https://c", "body": "Thanks\r\nagain"
         })];
-        let items = collect(&parse(comments), &[], vec![thread()]).unwrap();
+        let items = collect(&info(), &parse(comments), &[], vec![thread()], vec![]).unwrap();
         let out = render(&info(), &items);
         let expected = "\
 pr      #7 Fix it (OPEN) by alice  main <- fix  https://github.com/o/r/pull/7
