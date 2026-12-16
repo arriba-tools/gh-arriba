@@ -209,20 +209,30 @@ impl Client {
     }
 
     fn paginate(&self, path: &str, key: Option<&str>) -> Result<Vec<Value>> {
-        let mut next = Some(with_per_page(&self.url(path)));
-        let mut items = Vec::new();
-        while let Some(url) = next {
-            let resp = self.send(Method::GET, &url, None)?;
-            next = next_link(&resp);
-            let page = parse_json(resp)?;
+        self.get_pages(path, |page| {
             let array = match key {
                 Some(k) => page[k].clone(),
                 None => page,
             };
             match array {
-                Value::Array(a) => items.extend(a),
+                Value::Array(a) => Ok(a),
                 other => bail!("Expected a JSON array from {path}, got {other}"),
             }
+        })
+    }
+
+    /// Follow the next link on each page, collecting the items decoded from its body.
+    pub(super) fn get_pages<T>(
+        &self,
+        path: &str,
+        decode: impl Fn(Value) -> Result<Vec<T>>,
+    ) -> Result<Vec<T>> {
+        let mut next = Some(with_per_page(&self.url(path)));
+        let mut items = Vec::new();
+        while let Some(url) = next {
+            let resp = self.send(Method::GET, &url, None)?;
+            next = next_link(&resp);
+            items.extend(decode(parse_json(resp)?)?);
         }
         Ok(items)
     }

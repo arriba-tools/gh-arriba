@@ -75,11 +75,10 @@ pub fn commit_statuses(client: &Client, repo: &Repo, sha: &str) -> Result<Vec<Co
         #[serde(default, deserialize_with = "null_default")]
         statuses: Vec<CommitStatus>,
     }
-    let combined: Combined = parse(
-        client.get(&format!("{}/commits/{sha}/status", repo.api()))?,
-        "commit status",
-    )?;
-    Ok(combined.statuses)
+    client.get_pages(&format!("{}/commits/{sha}/status", repo.api()), |page| {
+        let combined: Combined = parse(page, "commit status")?;
+        Ok(combined.statuses)
+    })
 }
 
 #[cfg(test)]
@@ -118,6 +117,44 @@ mod tests {
     }
 
     #[test]
+    fn commit_statuses_includes_failures_and_pending_checks_on_later_pages() {
+        let mut server = Server::new();
+        let path = "/repos/o/r/commits/abc/status";
+        let next = format!("<{}{path}?per_page=100&page=2>; rel=\"next\"", server.url());
+        server
+            .mock("GET", path)
+            .match_query(Matcher::Exact("per_page=100".into()))
+            .with_header("Link", &next)
+            .with_body(r#"{"statuses":[{"context":"ci/build","state":"success"}]}"#)
+            .create();
+        server
+            .mock("GET", path)
+            .match_query(Matcher::Exact("per_page=100&page=2".into()))
+            .with_body(
+                r#"{"statuses":[
+                {"context":"ci/test","state":"failure"},
+                {"context":"ci/docs","state":"pending"}
+            ]}"#,
+            )
+            .create();
+        let client = Client::for_tests(&server.url());
+        let repo = Repo::parse("o/r").unwrap();
+        let statuses = commit_statuses(&client, &repo, "abc").unwrap();
+        let checks: Vec<_> = statuses
+            .iter()
+            .map(|s| (s.context.as_str(), s.state.as_str()))
+            .collect();
+        assert_eq!(
+            checks,
+            [
+                ("ci/build", "success"),
+                ("ci/test", "failure"),
+                ("ci/docs", "pending")
+            ]
+        );
+    }
+
+    #[test]
     fn checks_and_statuses_for_a_commit() {
         let mut server = Server::new();
         let checks = server
@@ -132,13 +169,13 @@ mod tests {
             )
             .create();
         server
-            .mock("GET", "/repos/o/r/commits/abc/status")
+            .mock("GET", "/repos/o/r/commits/abc/status?per_page=100")
             .with_body(
                 r#"{"state": "failure", "statuses": [{"context": "ci/x", "state": "failure"}]}"#,
             )
             .create();
         server
-            .mock("GET", "/repos/o/r/commits/def/status")
+            .mock("GET", "/repos/o/r/commits/def/status?per_page=100")
             .with_body(r#"{"state": "pending", "statuses": null}"#)
             .create();
         let client = Client::for_tests(&server.url());
