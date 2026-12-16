@@ -3,9 +3,10 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use serde_json::json;
 
 use super::User;
-use crate::api::{Client, PrRef};
+use crate::api::{Client, PrRef, encode_segment};
 
 #[derive(Debug, Deserialize)]
 pub struct Artifact {
@@ -26,4 +27,24 @@ pub fn artifacts(client: &Client, pr: &PrRef) -> Result<Vec<Artifact>> {
         .into_iter()
         .map(|v| serde_json::from_value(v).context("Failed to parse PR artifact"))
         .collect()
+}
+
+/// Create or update the caller's Markdown artifact and return its number on the PR.
+pub fn publish_artifact(
+    client: &Client,
+    pr: &PrRef,
+    name: &str,
+    sha: &str,
+    body: &str,
+) -> Result<u64> {
+    let path = format!("{}/artifacts/{}", pr.api(), encode_segment(name));
+    let result = client.put(
+        &path,
+        &json!({
+            "type": "generic", "commit_oid": sha, "body": body
+        }),
+    )?;
+    result["number"]
+        .as_u64()
+        .context("Missing PR artifact number")
 }

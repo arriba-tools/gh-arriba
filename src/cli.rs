@@ -385,6 +385,10 @@ pub struct FailuresArgs {
     /// Number, URL, or branch (default: PR for the current branch)
     pub pr: Option<String>,
 
+    /// Publish or update the CI failures report on the PR, including selected log excerpts
+    #[arg(long)]
+    pub publish: bool,
+
     /// Only checks whose name contains this text, repeatable
     #[arg(long = "job", value_name = "PATTERN")]
     pub jobs: Vec<String>,

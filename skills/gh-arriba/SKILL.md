@@ -101,6 +101,10 @@ gh arriba pr retry --mine                       # every open PR you authored
 `pr failures` saves each full log and reads the saved copy next time. `-o DIR` chooses where, and
 `--refresh` downloads again.
 
+When asked to share CI results on the PR, `gh arriba pr failures 123 --publish` updates the
+**CI failures** artifact for the inspected commit. Check the selected log excerpts for sensitive
+data before publishing. The JSON result includes `artifact_url`.
+
 ## Review Threads
 
 `gh` has no command to list, reply to, or resolve review threads.

@@ -104,7 +104,7 @@ gh arriba [options] <command>
 | `pr checks [PR]...` | Summarize state, mergeability, reviews, and checks, failing when a check failed |
 | `pr wait [PR]` | Wait until the PR is merged or closed or gets a review, or only some of those with `--for`, and print what happened |
 | `pr retry [PR]` | Rerun failed and cancelled checks on a PR, on all your PRs with `--mine`, or on every open PR with `--all` |
-| `pr failures [PR]` | Show failed checks with their failed steps and error lines, or `--grep` matches, saving full logs |
+| `pr failures [PR]` | Show failed steps and error lines or `--grep` matches, save full logs, and optionally publish a PR report with `--publish` |
 | `pr rebase [PR]` | Rebase onto the base branch, signed locally or server-side with `--remote` |
 | `pr reviewers [PR]` | Suggest reviewers from top contributors and request one with `--add` |
 | `pr labels [PR]` | List the repo's labels, `--suggest` some for the PR, and `--add` or `--remove` them by close match |
@@ -421,6 +421,18 @@ gh arriba pr failures --grep 'undefined reference|LNK2019'
 
 Logs of finished jobs are saved once, and later `run logs` and `pr failures` calls read the saved copy
 instead of downloading it again. Pass `--refresh` to download them anyway.
+
+Publish the selected checks, failed steps, job links, and log excerpts on the PR's Artifacts tab.
+
+```
+gh arriba pr failures 42 --publish
+```
+
+Each call updates your **CI failures** report for the commit inspected, even when no checks
+failed. Filters such as `--job` and `--grep` apply to the published report too. The command prints
+its URL or includes `artifact_url` in JSON. Full log files and local download errors stay local.
+Arriba redacts excerpt lines that match known secret patterns. Review the output without
+`--publish` first if your logs may contain sensitive information.
 
 Follow a run and print each job as it finishes, exiting 1 if any fails and 3 if `--timeout` passes
 first:

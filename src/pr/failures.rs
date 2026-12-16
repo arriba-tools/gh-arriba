@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::api::actions::{self, CheckRun, Job};
-use crate::api::{Repo, is_failed};
+use crate::api::{Repo, is_failed, pulls};
 use crate::cli::FailuresArgs;
 use crate::context::Ctx;
 use crate::log::{self, Excerpt};
@@ -87,6 +87,8 @@ struct Report {
     grep: Option<String>,
     /// Failed checks from other apps and commit statuses, which have no Actions log.
     skipped: Vec<Skipped>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifact_url: Option<String>,
 }
 
 /// Steps of a job that did not succeed.
@@ -197,7 +199,7 @@ pub fn run(ctx: &Ctx, args: FailuresArgs) -> Result<()> {
         inspect(ctx, &pr.repo, check, &base, &args)
     });
 
-    let report = Report {
+    let mut report = Report {
         pr: pr.to_string(),
         title: info.title,
         head_sha: sha.clone(),
@@ -205,7 +207,14 @@ pub fn run(ctx: &Ctx, args: FailuresArgs) -> Result<()> {
         jobs,
         grep: args.grep.as_ref().map(|re| re.as_str().to_string()),
         skipped,
+        artifact_url: None,
     };
+    if args.publish {
+        let body = markdown(&report, &args.jobs);
+        let number = pulls::publish_artifact(client, &pr, "CI failures", sha, &body)
+            .with_context(|| format!("Failed to publish CI failures on {pr}"))?;
+        report.artifact_url = Some(format!("{}/artifacts/{number}", info.url));
+    }
     if ctx.json {
         return output::print_json(&report);
     }
@@ -213,23 +222,98 @@ pub fn run(ctx: &Ctx, args: FailuresArgs) -> Result<()> {
     Ok(())
 }
 
-fn render(report: &Report) -> String {
+fn summary(report: &Report) -> String {
     let failed = report.jobs.len() + report.skipped.len();
-    let mut out = format!("{} {}: ", report.pr, report.title);
-    out.push_str(&match (failed, report.pending) {
+    match (failed, report.pending) {
         (0, 0) => "no failed checks".to_string(),
         (0, p) => format!("no failed checks, {p} pending"),
         (f, 0) => format!("{f} failed"),
         (f, p) => format!("{f} failed, {p} pending"),
-    });
-    out.push('\n');
+    }
+}
+
+fn job_title(job: &FailedJob) -> String {
+    if job.workflow.is_empty() {
+        job.name.clone()
+    } else {
+        format!("{} / {}", job.workflow, job.name)
+    }
+}
+
+/// Keep check names and step names on one line as literal Markdown text.
+fn literal(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if "\\`*_[]<>~&!|".contains(c) {
+            out.push('\\');
+        }
+        out.push(if c.is_control() { ' ' } else { c });
+    }
+    out
+}
+
+fn heading(name: &str, conclusion: &str, url: &str) -> String {
+    let mut out = format!("\n### {} ({})\n", literal(name), literal(conclusion));
+    if let Ok(link) = reqwest::Url::parse(url)
+        && matches!(link.scheme(), "http" | "https")
+    {
+        out.push_str(&format!("\n<{link}>\n"));
+    }
+    out
+}
+
+/// Publish excerpts only. Local paths and download errors stay in the terminal.
+fn markdown(report: &Report, jobs: &[String]) -> String {
+    let mut out = format!(
+        "## CI failures for `{}`\n\n{}\n",
+        report.head_sha,
+        summary(report)
+    );
+    if !jobs.is_empty() {
+        out.push_str(&format!("\nJob filters: {}\n", literal(&jobs.join(", "))));
+    }
+    if report.grep.is_some() {
+        out.push_str("\nExcerpts show matches for a custom log filter.\n");
+    }
+    for job in &report.jobs {
+        out.push_str(&heading(&job_title(job), &job.conclusion, &job.url));
+        if !job.failed_steps.is_empty() {
+            out.push_str(&format!(
+                "\nFailed steps: {}\n",
+                literal(&job.failed_steps.join(", "))
+            ));
+        }
+        match &job.excerpt {
+            None => out.push_str("\nLog unavailable.\n"),
+            Some(x) if x.blocks.is_empty() => out.push_str("\nNo matching lines shown.\n"),
+            Some(x) => {
+                // Indentation keeps even Markdown fences in logs inside the code block.
+                let patterns = secretscan::patterns::get_all_patterns();
+                out.push('\n');
+                for line in log::render(x, None, "").replace('\r', " ").lines() {
+                    if patterns.values().any(|re| re.is_match(line)) {
+                        out.push_str("    [redacted]\n");
+                    } else {
+                        out.push_str(&format!("    {line}\n"));
+                    }
+                }
+            }
+        }
+    }
+    if !report.skipped.is_empty() {
+        out.push_str("\n## External checks\n");
+        for check in &report.skipped {
+            out.push_str(&heading(&check.name, &check.conclusion, &check.url));
+        }
+    }
+    out
+}
+
+fn render(report: &Report) -> String {
+    let mut out = format!("{} {}: {}\n", report.pr, report.title, summary(report));
 
     for job in &report.jobs {
-        let title = if job.workflow.is_empty() {
-            job.name.clone()
-        } else {
-            format!("{} / {}", job.workflow, job.name)
-        };
+        let title = job_title(job);
         out.push_str(&format!("\n{title} ({})\n", job.conclusion));
         out.push_str(&format!("  {}\n", job.url));
         if !job.failed_steps.is_empty() {
@@ -260,6 +344,9 @@ fn render(report: &Report) -> String {
             "skipped external check {} ({}){url}\n",
             s.name, s.conclusion
         ));
+    }
+    if let Some(url) = &report.artifact_url {
+        out.push_str(&format!("\nPublished {url}\n"));
     }
     out
 }
@@ -333,6 +420,7 @@ mod tests {
     #[test]
     fn render_lists_jobs_and_skipped_checks() {
         let report = Report {
+            artifact_url: None,
             pr: "o/r#7".to_string(),
             title: "Fix".to_string(),
             head_sha: "abc".to_string(),
@@ -384,6 +472,7 @@ mod tests {
 
     fn failures_args(out: &std::path::Path) -> FailuresArgs {
         FailuresArgs {
+            publish: false,
             pr: Some("o/r#5".to_string()),
             jobs: Vec::new(),
             out: Some(out.to_path_buf()),
@@ -443,6 +532,82 @@ mod tests {
             .mock("GET", "/repos/o/r/actions/jobs/2")
             .with_status(404)
             .create();
+    }
+
+    #[test]
+    fn publishes_selected_excerpts_for_the_inspected_commit() {
+        let mut server = Server::new();
+        serve_pr(&mut server);
+        server
+            .mock("GET", "/repos/o/r/actions/jobs/1/logs")
+            .with_body("unrelated\nKEY=AKIAQWERTYUIOPASDFGH\n```\nerror: boom\n")
+            .create();
+        let put = server
+            .mock("PUT", "/repos/o/r/pulls/5/artifacts/CI%20failures")
+            .match_body(Matcher::Json(json!({
+                "type": "generic",
+                "commit_oid": "abc",
+                "body": concat!(
+                    "## CI failures for `abc`\n\n1 failed\n",
+                    "\nJob filters: Ubuntu\n",
+                    "\nExcerpts show matches for a custom log filter.\n",
+                    "\n### CI / Ubuntu (failure)\n\n<https://h/1>\n",
+                    "\nFailed steps: Build\n",
+                    "\n    line 2:\n    [redacted]\n      ```\n      error: boom\n"
+                )
+            })))
+            .with_status(201)
+            .with_body(r#"{"number": 8}"#)
+            .create();
+        let out = std::env::temp_dir().join(format!("gh-arriba-publish-{}", std::process::id()));
+        let mut args = failures_args(&out);
+        args.publish = true;
+        args.refresh = true;
+        args.context = 2;
+        args.grep = Some(regex::Regex::new("boom").unwrap());
+        args.jobs = vec!["Ubuntu".into()];
+        run(&ctx(&server, true), args).unwrap();
+        put.assert();
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn publishing_updates_a_clean_report_and_surfaces_errors() {
+        let mut server = Server::new();
+        serve_pr(&mut server);
+        let path = "/repos/o/r/pulls/5/artifacts/CI%20failures";
+        let update = server
+            .mock("PUT", path)
+            .match_body(Matcher::PartialJson(json!({
+                "body": "## CI failures for `abc`\n\nno failed checks\n\nJob filters: Docs\n"
+            })))
+            .with_body(r#"{"number": 8}"#)
+            .create();
+        let denied = server
+            .mock("PUT", path)
+            .with_status(403)
+            .with_body(r#"{"message":"Forbidden"}"#)
+            .create();
+        let args = || {
+            let mut a = failures_args(&std::env::temp_dir());
+            a.jobs = vec!["Docs".into()];
+            a.publish = true;
+            a
+        };
+        let ctx = ctx(&server, false);
+        run(&ctx, args()).unwrap();
+        update.assert();
+        let err = run(&ctx, args()).unwrap_err();
+        assert!(format!("{err:#}").contains("Forbidden"));
+        denied.assert();
+    }
+
+    #[test]
+    fn markdown_keeps_check_names_on_one_line_and_omits_non_web_links() {
+        assert_eq!(
+            heading("Lint\n[link](x)", "failure", "file:///tmp/log"),
+            "\n### Lint \\[link\\](x) (failure)\n"
+        );
     }
 
     #[test]
@@ -513,6 +678,7 @@ mod tests {
     #[test]
     fn render_summary_counts() {
         let report = |pending, skipped: usize| Report {
+            artifact_url: None,
             pr: "o/r#7".to_string(),
             title: "Fix".to_string(),
             head_sha: "abc".to_string(),
