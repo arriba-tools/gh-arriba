@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::api::Repo;
@@ -141,22 +141,44 @@ struct Origin {
     upstream_repo: Option<String>,
 }
 
-fn origin(root: &Path, branch: &str) -> Origin {
-    let config = |key: &str| {
-        git_in(
-            root,
-            &["config", "--get", &format!("branch.{branch}.{key}")],
-        )
-        .ok()
-        .filter(|v| !v.is_empty())
-    };
-    let upstream_repo = config("remote")
-        .and_then(|remote| git_in(root, &["remote", "get-url", &remote]).ok())
-        .and_then(|url| repo_of_url(&url));
-    Origin {
-        recorded: config(PR_KEY).and_then(|n| n.parse().ok()),
-        upstream_repo,
+/// What ties each of `branches` to its PR, from one read of the branch config of the repository at
+/// `root` and one URL lookup for each remote the branches name.
+fn origins(root: &Path, branches: &[Option<&str>]) -> Vec<Origin> {
+    // Git prints the section and key lowercased and the branch name as it is.
+    let text = git_in(root, &["config", "-z", "--get-regexp", r"^branch\."]).unwrap_or_default();
+    let config: HashMap<&str, &str> = text
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\n'))
+        .collect();
+    let mut repos: HashMap<&str, Option<String>> = HashMap::new();
+    let mut out = Vec::new();
+    for branch in branches {
+        let Some(branch) = branch else {
+            out.push(Origin::default());
+            continue;
+        };
+        let get = |key: &str| {
+            config
+                .get(format!("branch.{branch}.{key}").as_str())
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+        };
+        let upstream_repo = get("remote").and_then(|remote| {
+            repos
+                .entry(remote)
+                .or_insert_with(|| {
+                    git_in(root, &["remote", "get-url", remote])
+                        .ok()
+                        .and_then(|url| repo_of_url(&url))
+                })
+                .clone()
+        });
+        out.push(Origin {
+            recorded: get(PR_KEY).and_then(|n| n.parse().ok()),
+            upstream_repo,
+        });
     }
+    out
 }
 
 /// The PR of a branch, among the PRs with its name. Names repeat across forks, so a PR counts only
@@ -187,15 +209,8 @@ fn pick_pr(
 fn rows(ctx: &Ctx, root: &Path) -> Result<Vec<Row>> {
     let list = git_in(root, &["worktree", "list", "--porcelain"])?;
     let worktrees = parse_list(&list);
-    let origins: Vec<Origin> = worktrees
-        .iter()
-        .map(|w| {
-            w.branch
-                .as_deref()
-                .map(|b| origin(root, b))
-                .unwrap_or_default()
-        })
-        .collect();
+    let names: Vec<Option<&str>> = worktrees.iter().map(|w| w.branch.as_deref()).collect();
+    let origins = origins(root, &names);
     let by_name: Vec<String> = worktrees
         .iter()
         .zip(&origins)
@@ -903,6 +918,16 @@ prunable gitdir file points to non-existent location
             .match_body(Matcher::Regex("headRefName".into()))
             .with_body(json!({"data": {"repository": {"b0": {"nodes": prs}}}}).to_string())
             .create();
+    }
+
+    #[test]
+    fn origins_read_trimmed_config_for_each_branch() {
+        let s = Scratch::new("origins");
+        s.git(&["config", "branch.fix/a.gh-arriba-pr", " 7 "]);
+        let found = origins(&s.root(), &[Some("fix/a"), None, Some("fix/none")]);
+        assert_eq!(found[0].recorded, Some(7));
+        assert_eq!(found[1].recorded, None);
+        assert_eq!(found[2].recorded, None);
     }
 
     #[test]
