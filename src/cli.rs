@@ -37,8 +37,9 @@ pub enum Command {
     /// Upload images and print the markdown that shows them in a comment
     ///
     /// GitHub hosts each image against the repository, which needs write access to it. An upload
-    /// cannot be undone. With --gist, each image is pushed into one of your gists instead and
-    /// linked by its raw URL, which anyone with the gist's link can open.
+    /// cannot be undone. With --gist, each file is pushed into one of your gists instead and
+    /// linked by its raw URL, which anyone with the gist's link can open. A gist takes any file,
+    /// and one that is not an image prints as a link rather than inline.
     Upload(UploadArgs),
     /// Watch workflow runs and download their logs
     #[command(subcommand)]
@@ -76,7 +77,7 @@ pub struct UploadArgs {
     /// Images to upload, each with optional alt text after `#`, as in `login.png#Login error`
     #[arg(required = true, value_name = "FILE[#ALT]")]
     pub files: Vec<String>,
-    /// Push the images into this gist of yours, replacing files of the same name
+    /// Push the files, images or not, into this gist of yours, replacing files of the same name
     #[arg(long, value_name = "ID|URL")]
     pub gist: Option<String>,
     /// Fail when a signed-out visitor cannot open an upload's URL, after printing it
