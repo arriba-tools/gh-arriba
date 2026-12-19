@@ -378,6 +378,10 @@ pub struct RetryArgs {
     #[arg(long, conflicts_with = "mine")]
     pub all: bool,
 
+    /// Rerun only failed jobs whose name contains this text, repeatable
+    #[arg(long = "job", value_name = "PATTERN")]
+    pub jobs: Vec<String>,
+
     /// Print the run tree without rerunning
     #[arg(long)]
     pub dry_run: bool,

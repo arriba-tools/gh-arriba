@@ -103,7 +103,7 @@ gh arriba [options] <command>
 | `pr dump [PR]` | Write the discussion as grep-friendly text, including PR reports with `--artifacts` |
 | `pr checks [PR]...` | Summarize state, mergeability, reviews, and checks, failing when a check failed |
 | `pr wait [PR]` | Wait until the PR is merged or closed or gets a review, or only some of those with `--for`, and print what happened |
-| `pr retry [PR]` | Rerun failed and cancelled checks on a PR, on all your PRs with `--mine`, or on every open PR with `--all` |
+| `pr retry [PR]` | Rerun failed and cancelled checks on a PR, on all your PRs with `--mine`, or on every open PR with `--all`, or only the jobs `--job` names |
 | `pr failures [PR]` | Show failed checks with their failed steps and error lines, or `--grep` matches, saving full logs |
 | `pr rebase [PR]` | Rebase onto the base branch, signed locally or server-side with `--remote` |
 | `pr reviewers [PR]` | Suggest reviewers from top contributors and request one with `--add` |
@@ -368,6 +368,15 @@ Rerun every failed check across all your open PRs:
 ```
 gh arriba pr retry --mine
 ```
+
+Rerun only a flaky job, and leave a failure you expect alone:
+
+```
+gh arriba pr retry 123 --job ubuntu
+```
+
+`--job` keeps failed jobs whose names contain the text, ignoring case. When it leaves out another
+failed job of the same workflow run, each matching job is rerun on its own.
 
 Rerun every failed check on every open PR in a repo, whoever authored it, after confirming the runs
 it found:
