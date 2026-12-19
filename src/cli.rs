@@ -61,6 +61,9 @@ pub enum Command {
     /// List and prune git worktrees by the state of their pull requests
     #[command(subcommand)]
     Worktree(WorktreeCommand),
+    /// Delete local branches of your PRs that merged or closed
+    #[command(subcommand)]
+    Branch(BranchCommand),
     /// Show a desktop notification, or raise them for your GitHub inbox
     #[command(alias = "notifications")]
     Notify(NotifyArgs),
@@ -1000,6 +1003,23 @@ pub struct WorktreeAddArgs {
 
     /// Directory for the worktree (default: <repo>-pr-<N> beside the main worktree)
     pub dir: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+pub enum BranchCommand {
+    /// Delete local branches of your merged or closed PRs that no worktree has checked out
+    Prune(BranchPruneArgs),
+}
+
+#[derive(Args)]
+pub struct BranchPruneArgs {
+    /// Print what would be deleted without deleting it
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Delete branches with unpushed commits too
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Args)]

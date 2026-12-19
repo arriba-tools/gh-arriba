@@ -110,6 +110,7 @@ fn run() -> Result<()> {
         Command::Dependabot(cmd) => dependabot::run(&ctx()?, cmd),
         Command::Runners(args) => runners::run(&ctx()?, args),
         Command::Worktree(cmd) => worktree::run(&ctx()?, cmd),
+        Command::Branch(cmd) => worktree::branch::run(&ctx()?, cmd),
         Command::Notify(args) => notifications::run(ctx, cli.yes, args),
         Command::Inbox(cmd) => inbox::run(&ctx()?, cmd),
         Command::Config(args) => config::run(&ctx()?, args),
