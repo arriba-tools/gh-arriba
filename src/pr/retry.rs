@@ -9,6 +9,7 @@ use crate::api::{Client, PrRef, Repo, is_failed, parse_pr_ref};
 use crate::cli::RetryArgs;
 use crate::context::{Ctx, git};
 use crate::pr::rollup::latest;
+use crate::run::name_matches;
 use crate::{output, parallel, prompt};
 
 /// GitHub allows a workflow run to be rerun for this long after its initial run.
@@ -34,6 +35,9 @@ fn fetch_checks(client: &Client, pr: &PrRef) -> Result<Checks> {
 struct FailedJob {
     name: String,
     conclusion: String,
+    /// The Actions job, which a rerun of this job alone names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_id: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -41,8 +45,18 @@ struct RunPlan {
     run_id: u64,
     workflow: String,
     jobs: Vec<FailedJob>,
+    /// Whether --job left out some of the run's failed jobs, so its jobs are rerun one at a time.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    by_job: bool,
     /// "rerun", "already rerun", "dry-run", or the error from the rerun request.
     result: String,
+}
+
+/// The job ID at the end of an Actions job URL, as in `.../actions/runs/9/job/42`.
+fn job_id(url: Option<&str>) -> Option<u64> {
+    let path = url?.split(['?', '#']).next()?;
+    let (rest, id) = path.trim_end_matches('/').rsplit_once('/')?;
+    rest.ends_with("/job").then(|| id.parse().ok()).flatten()
 }
 
 #[derive(Debug, Serialize)]
@@ -54,13 +68,21 @@ struct PrPlan {
     /// Failed checks that can't be rerun, such as external commit statuses or expired runs.
     skipped: Vec<String>,
     pending: usize,
+    /// Failed checks whose names --job does not match.
+    #[serde(skip_serializing_if = "is_zero")]
+    unmatched: usize,
     /// GitHub Actions status when checks are stuck pending with no failures.
     #[serde(skip_serializing_if = "Option::is_none")]
     actions_status: Option<String>,
 }
 
-/// Group failed check runs by workflow run, and collect what cannot be rerun.
-fn plan(pr: &PrRef, checks: Checks) -> PrPlan {
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Group failed check runs by workflow run, and collect what cannot be rerun. Only failures whose
+/// name contains one of `patterns` count, or all of them when there are none.
+fn plan(pr: &PrRef, checks: Checks, patterns: &[String]) -> PrPlan {
     let runs = latest(checks.runs);
     let pending = runs.iter().filter(|r| r.status != "COMPLETED").count()
         + checks
@@ -72,8 +94,16 @@ fn plan(pr: &PrRef, checks: Checks) -> PrPlan {
     let cutoff = Utc::now() - TimeDelta::days(RERUN_WINDOW_DAYS);
     let mut groups: BTreeMap<(String, u64), Vec<FailedJob>> = BTreeMap::new();
     let mut skipped = Vec::new();
+    let mut unmatched = 0;
+    // Runs with a failed job left out, whose matched jobs must then be rerun one at a time.
+    let mut partial = HashSet::new();
     for run in &runs {
         if !is_failed(run.conclusion.as_deref()) {
+            continue;
+        }
+        if !name_matches(&run.name, patterns) {
+            unmatched += 1;
+            partial.extend(run.run_id);
             continue;
         }
         let conclusion = run.conclusion.as_deref().unwrap_or_default().to_lowercase();
@@ -94,12 +124,18 @@ fn plan(pr: &PrRef, checks: Checks) -> PrPlan {
                 .push(FailedJob {
                     name: run.name.clone(),
                     conclusion,
+                    job_id: job_id(run.url.as_deref()),
                 }),
             None => skipped.push(format!("{} ({conclusion})", run.name)),
         }
     }
     for status in &checks.statuses {
-        if matches!(status.state.as_str(), "FAILURE" | "ERROR") {
+        if !matches!(status.state.as_str(), "FAILURE" | "ERROR") {
+            continue;
+        }
+        if !name_matches(&status.context, patterns) {
+            unmatched += 1;
+        } else {
             skipped.push(format!(
                 "{} ({})",
                 status.context,
@@ -118,11 +154,13 @@ fn plan(pr: &PrRef, checks: Checks) -> PrPlan {
                 run_id,
                 workflow,
                 jobs,
+                by_job: partial.contains(&run_id),
                 result: String::new(),
             })
             .collect(),
         skipped,
         pending,
+        unmatched,
         actions_status: None,
     }
 }
@@ -280,7 +318,7 @@ pub fn run(ctx: &Ctx, args: RetryArgs) -> Result<()> {
     let mut status_checked: Option<String> = None;
     let fetched = parallel::map(&prs, |pr| fetch_checks(client, pr));
     for (pr, checks) in prs.iter().zip(fetched) {
-        let mut plan = plan(pr, checks?);
+        let mut plan = plan(pr, checks?, &args.jobs);
 
         if plan.runs.is_empty() && plan.pending > 0 {
             // Checks stuck pending with nothing failed often means an Actions outage.
@@ -321,13 +359,19 @@ pub fn run(ctx: &Ctx, args: RetryArgs) -> Result<()> {
             } else if sent.contains(&run.run_id) {
                 "already rerun".to_string()
             } else {
-                let path = format!(
-                    "{}/actions/runs/{}/rerun-failed-jobs",
-                    pr.repo.api(),
-                    run.run_id
-                );
-                match client.post(&path, &json!({})) {
-                    Ok(_) => {
+                let sending = match run.by_job {
+                    true => rerun_jobs(client, &pr.repo, &run.jobs),
+                    false => {
+                        let path = format!(
+                            "{}/actions/runs/{}/rerun-failed-jobs",
+                            pr.repo.api(),
+                            run.run_id
+                        );
+                        client.post(&path, &json!({})).map(|_| ())
+                    }
+                };
+                match sending {
+                    Ok(()) => {
                         sent.insert(run.run_id);
                         "rerun".to_string()
                     }
@@ -350,10 +394,26 @@ pub fn run(ctx: &Ctx, args: RetryArgs) -> Result<()> {
     Ok(())
 }
 
+/// Rerun each of `jobs` on its own, for a run where --job left out some failed jobs.
+fn rerun_jobs(client: &Client, repo: &Repo, jobs: &[FailedJob]) -> Result<()> {
+    for job in jobs {
+        let id = job
+            .job_id
+            .with_context(|| format!("{} has no Actions job to rerun", job.name))?;
+        let path = format!("{}/actions/jobs/{id}/rerun", repo.api());
+        client
+            .post(&path, &json!({}))
+            .with_context(|| format!("Failed to rerun {}", job.name))?;
+    }
+    Ok(())
+}
+
 /// The state of a PR with no runs to rerun. Skipped checks still failed, so it is not passing.
 fn idle_state(plan: &PrPlan) -> String {
     if !plan.skipped.is_empty() {
         "nothing to rerun".to_string()
+    } else if plan.unmatched > 0 {
+        "no failed job matches --job".to_string()
     } else if plan.pending > 0 {
         format!("no failures, {} pending", plan.pending)
     } else {
@@ -369,6 +429,10 @@ fn print_summary(plan: &PrPlan) {
     }
     for s in &plan.skipped {
         println!("  skipped {s}");
+    }
+    if plan.unmatched > 0 && (!plan.runs.is_empty() || !plan.skipped.is_empty()) {
+        let left = output::plural(plan.unmatched, "other failed check");
+        println!("  left {left} that --job does not match");
     }
     if let Some(status) = plan
         .actions_status
@@ -435,6 +499,7 @@ mod tests {
             target: Some(target.into()),
             mine,
             all: false,
+            jobs: Vec::new(),
             dry_run,
         }
     }
@@ -445,6 +510,7 @@ mod tests {
             target: None,
             mine: false,
             all: true,
+            jobs: Vec::new(),
             dry_run,
         }
     }
@@ -682,7 +748,7 @@ mod tests {
                 target_url: None,
             }],
         };
-        let plan = plan(&pr(), checks);
+        let plan = plan(&pr(), checks, &[]);
         let runs: Vec<(u64, usize)> = plan.runs.iter().map(|r| (r.run_id, r.jobs.len())).collect();
         assert_eq!(runs, vec![(10, 2), (11, 1)]);
         assert_eq!(plan.pending, 1);
@@ -830,11 +896,13 @@ mod tests {
                     run_id,
                     workflow: "Build".to_string(),
                     jobs: Vec::new(),
+                    by_job: false,
                     result: String::new(),
                 })
                 .collect(),
             skipped: Vec::new(),
             pending: 0,
+            unmatched: 0,
             actions_status: None,
         };
         assert_eq!(sweep_question(&[plan_of(1, &[])]), None);
@@ -854,10 +922,12 @@ mod tests {
                 run_id: 10,
                 workflow: "Build".to_string(),
                 jobs: Vec::new(),
+                by_job: false,
                 result: String::new(),
             }],
             skipped: Vec::new(),
             pending: 0,
+            unmatched: 0,
             actions_status: None,
         };
         assert_eq!(
@@ -888,7 +958,7 @@ mod tests {
             ],
             statuses: Vec::new(),
         };
-        let plan = plan(&pr(), checks);
+        let plan = plan(&pr(), checks, &[]);
         let runs: Vec<u64> = plan.runs.iter().map(|r| r.run_id).collect();
         assert_eq!(runs, vec![11]);
         assert_eq!(plan.skipped, vec!["Build (10, older than 30 days)"]);
@@ -904,6 +974,7 @@ mod tests {
                 runs: Vec::new(),
                 skipped: skipped.iter().map(|s| s.to_string()).collect(),
                 pending,
+                unmatched: 0,
                 actions_status: None,
             })
         };
@@ -914,6 +985,104 @@ mod tests {
             "nothing to rerun"
         );
         assert_eq!(state(&["ci/jenkins (error)"], 2), "nothing to rerun");
+    }
+
+    #[test]
+    fn job_ids_come_from_actions_job_urls() {
+        let url = "https://github.com/o/r/actions/runs/9/job/42?pr=7";
+        assert_eq!(job_id(Some(url)), Some(42));
+        assert_eq!(
+            job_id(Some("https://github.com/o/r/actions/runs/9/job/42/")),
+            Some(42)
+        );
+        assert_eq!(job_id(Some("https://github.com/o/r/actions/runs/9")), None);
+        assert_eq!(job_id(Some("https://ci.example.com/build/7")), None);
+        assert_eq!(job_id(None), None);
+    }
+
+    /// A failed check in run `run_id` whose details URL names Actions job `job`.
+    fn job_node(name: &str, run_id: u64, job: u64) -> Value {
+        let mut node = node(name, "Build", run_id, "FAILURE");
+        node["detailsUrl"] = json!(format!(
+            "https://github.com/o/r/actions/runs/{run_id}/job/{job}"
+        ));
+        node
+    }
+
+    #[test]
+    fn a_job_filter_reruns_only_the_jobs_it_names() {
+        let mut server = Server::new();
+        // Run 10 fails on Ubuntu and on PS5, and run 11 only on Ubuntu.
+        mock_rollup(
+            &mut server,
+            7,
+            vec![
+                job_node("Ubuntu GCC", 10, 100),
+                job_node("PS5", 10, 101),
+                job_node("ubuntu clang", 11, 110),
+            ],
+        );
+        let ubuntu = server
+            .mock("POST", "/repos/o/r/actions/jobs/100/rerun")
+            .with_status(201)
+            .expect(1)
+            .create();
+        let ps5 = server
+            .mock("POST", "/repos/o/r/actions/jobs/101/rerun")
+            .expect(0)
+            .create();
+        let whole_10 = server
+            .mock("POST", "/repos/o/r/actions/runs/10/rerun-failed-jobs")
+            .expect(0)
+            .create();
+        // Every failure of run 11 matches, so the run reruns its failed jobs in one call.
+        let whole_11 = server
+            .mock("POST", "/repos/o/r/actions/runs/11/rerun-failed-jobs")
+            .with_status(201)
+            .expect(1)
+            .create();
+        let mut retry = args("7", false, false);
+        retry.jobs = vec!["UBUNTU".into()];
+        run(&ctx(&server, false), retry).unwrap();
+        ubuntu.assert();
+        ps5.assert();
+        whole_10.assert();
+        whole_11.assert();
+    }
+
+    #[test]
+    fn a_job_filter_counts_what_it_leaves_out() {
+        let failed = |name: &str, job: u64| {
+            let mut c = check(
+                name,
+                "Build",
+                Some(10),
+                Some("FAILURE"),
+                "2026-01-01T00:00:00Z",
+            );
+            c.url = Some(format!("https://github.com/o/r/actions/runs/10/job/{job}"));
+            c
+        };
+        let checks = |runs| Checks {
+            title: "Fix".to_string(),
+            runs,
+            statuses: Vec::new(),
+        };
+        let only = ["ps5".to_string()];
+        let some = plan(
+            &pr(),
+            checks(vec![failed("Ubuntu", 100), failed("PS5", 101)]),
+            &only,
+        );
+        assert_eq!(some.unmatched, 1);
+        assert_eq!(some.runs.len(), 1);
+        assert!(some.runs[0].by_job);
+        assert_eq!(some.runs[0].jobs[0].job_id, Some(101));
+
+        let none = ["windows".to_string()];
+        let left = plan(&pr(), checks(vec![failed("Ubuntu", 100)]), &none);
+        assert!(left.runs.is_empty());
+        assert_eq!(idle_state(&left), "no failed job matches --job");
     }
 
     #[test]

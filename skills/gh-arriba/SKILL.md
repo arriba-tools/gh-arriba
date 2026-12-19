@@ -95,6 +95,7 @@ gh arriba pr checks 123                         # state, mergeability, reviews, 
 gh arriba pr failures 123                       # failed steps with their error lines
 gh arriba pr failures 123 --job windows --grep 'error C\d+'
 gh arriba pr retry 123                          # reruns failed and cancelled checks
+gh arriba pr retry 123 --job ubuntu             # only failed jobs whose names contain ubuntu
 gh arriba pr retry --mine                       # every open PR you authored
 ```
 
