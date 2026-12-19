@@ -20,8 +20,8 @@ AI agents and describes the version that printed it.
   command that would ask you to pick fails until you name the choice, as in
   `dependabot merge --all-ready` or `dependabot rebase --all`.
 - A reply or comment body is an argument, or stdin when the argument is `-` or left out.
-- `pr apply`, `pr retry`, `release`, `worktree prune`, `inbox clean`, `run artifacts --prune`, and
-  `run caches --prune` take `--dry-run`. Run it first.
+- `pr apply`, `pr retry`, `release`, `worktree prune`, `branch prune`, `inbox clean`,
+  `run artifacts --prune`, and `run caches --prune` take `--dry-run`. Run it first.
 - Auth is the token from `gh auth token`, or else `GH_TOKEN` or `GITHUB_TOKEN`. `GH_HOST` targets
   GitHub Enterprise Server.
 
@@ -245,6 +245,7 @@ the markdown, when a URL does not open without signing in.
 | `gh arriba worktree list` | Worktrees with their PR, its state and checks, and unpushed work |
 | `gh arriba worktree add 123` | Check one of your PRs out into a new worktree |
 | `gh arriba worktree prune --dry-run` | Worktrees of your merged or closed PRs that prune would remove |
+| `gh arriba branch prune --dry-run` | Local branches of your merged or closed PRs that prune would delete |
 | `gh arriba runners --queued` | Self-hosted runners, what they run, and the jobs waiting, `--org` for an organization |
 | `gh arriba inbox clean --dry-run` | Notifications whose PR or issue merged or closed, which clean would mark done |
 | `gh arriba notify "tests done"` | Show the user a desktop notification |

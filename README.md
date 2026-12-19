@@ -22,7 +22,7 @@ agents can drive the same workflows a person runs by hand.
   - [Repositories](#repositories)
   - [Dependabot](#dependabot)
   - [Runners](#runners)
-  - [Worktrees](#worktrees)
+  - [Worktrees and branches](#worktrees-and-branches)
   - [Notifications](#notifications)
   - [Inbox](#inbox)
   - [Options](#options)
@@ -211,13 +211,17 @@ it waits. GitHub lists at most 300 changed files between two commits.
 Listing runners needs admin access: for an organization, an org admin token with the `admin:org`
 scope (`gh auth refresh -s admin:org`). Without it, `runners` falls back to `--from-jobs`.
 
-### Worktrees
+### Worktrees and branches
 
 | Command | Description |
 |---------|-------------|
 | `worktree list` | List worktrees with their PR, its state and checks, and uncommitted or unpushed work |
 | `worktree prune` | Remove worktrees of your PRs that merged or closed, and their branches, keeping any with unpushed work |
 | `worktree add <PR> [DIR]` | Check one of your PRs out into a new worktree beside the main one, or print the one it already has |
+| `branch prune` | Delete local branches of your PRs that merged or closed that no worktree has checked out, keeping any with unpushed commits |
+
+`branch prune` never deletes the default branch, and leaves a branch checked out in a worktree to
+`worktree prune`.
 
 ### Notifications
 

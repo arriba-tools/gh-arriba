@@ -9,6 +9,8 @@ use crate::cli::{WorktreeAddArgs, WorktreeCommand, WorktreePruneArgs};
 use crate::context::{Ctx, git, git_in};
 use crate::{output, prompt};
 
+pub mod branch;
+
 pub fn run(ctx: &Ctx, cmd: WorktreeCommand) -> Result<()> {
     match cmd {
         WorktreeCommand::List => list(ctx),
@@ -284,6 +286,33 @@ struct Candidate {
     kept: Option<String>,
 }
 
+/// Why a PR is done with, as in `PR #42 merged`, when it is the viewer's and merged or closed.
+fn finished(pr: &BranchPr, viewer: &str) -> Option<String> {
+    if !pr.author.eq_ignore_ascii_case(viewer) {
+        return None;
+    }
+    match pr.state.as_str() {
+        "MERGED" => Some(format!("PR #{} merged", pr.number)),
+        "CLOSED" => Some(format!("PR #{} closed", pr.number)),
+        _ => None,
+    }
+}
+
+/// Why a finished branch stays: work that isn't on the remote, unless `force` is set. `pushed`
+/// tells whether its commit is the PR's head or on a remote branch, either of which makes it safe
+/// to drop locally.
+fn unsaved(local: &Local, force: bool, pushed: impl FnOnce() -> bool) -> Option<String> {
+    if force {
+        None
+    } else if local.changes > 0 {
+        Some(format!("{} uncommitted changes", local.changes))
+    } else if local.ahead > 0 {
+        Some(format!("{} unpushed commits", local.ahead))
+    } else {
+        (!pushed()).then(|| "commits on no remote branch".to_string())
+    }
+}
+
 /// The worktrees of the viewer's own PRs that merged or closed. Worktrees of other people's PRs, and
 /// ones with no PR to tell whose they are, are never candidates. Each
 /// is kept when it is locked or holds work that isn't on the remote, unless `force` is set.
@@ -303,30 +332,14 @@ fn plan_prune(
         if w.main || w.bare || w.prunable {
             continue;
         }
-        let Some(p) =
-            r.pr.as_ref()
-                .filter(|p| p.author.eq_ignore_ascii_case(viewer))
-        else {
+        let Some((p, reason)) = r.pr.as_ref().and_then(|p| Some((p, finished(p, viewer)?))) else {
             continue;
         };
-        let reason = match p.state.as_str() {
-            "MERGED" => format!("PR #{} merged", p.number),
-            "CLOSED" => format!("PR #{} closed", p.number),
-            _ => continue,
-        };
-        let l = &r.local;
-        let kept = if w.locked {
-            Some("locked".to_string())
-        } else if force {
-            None
-        } else if l.changes > 0 {
-            Some(format!("{} uncommitted changes", l.changes))
-        } else if l.ahead > 0 {
-            Some(format!("{} unpushed commits", l.ahead))
-        } else {
-            // A merged PR's head, or any commit a remote branch has, is safe to drop locally.
-            let pushed = p.head_oid == w.head || on_remote(&w.head);
-            (!pushed).then(|| "commits on no remote branch".to_string())
+        let kept = match w.locked {
+            true => Some("locked".to_string()),
+            false => unsaved(&r.local, force, || {
+                p.head_oid == w.head || on_remote(&w.head)
+            }),
         };
         out.push(Candidate {
             path: w.path.clone(),
@@ -763,7 +776,7 @@ prunable gitdir file points to non-existent location
         assert_eq!(l, Local::default());
     }
 
-    fn pr(number: u64, author: &str, state: &str) -> BranchPr {
+    pub(super) fn pr(number: u64, author: &str, state: &str) -> BranchPr {
         BranchPr {
             number,
             title: String::new(),
