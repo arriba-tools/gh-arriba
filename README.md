@@ -59,7 +59,7 @@ Upgrade with `gh extension upgrade arriba`.
 | [`pr rebase`](#pr-rebase) | Rebases a PR, signed |
 | [`pr reviewers`](#pr-reviewers) | Suggests reviewers, and requests them |
 | [`pr labels`](#pr-labels) | Suggests labels, and adds or removes them |
-| [`upload`](#upload) | Uploads images to show in comments |
+| [`upload`](#upload) | Uploads images to show in comments, or any file to a gist |
 | [`run logs`](#run-logs) | Downloads job logs |
 | [`run watch`](#run-watch) | Follows runs until they finish |
 | [`run dispatch`](#run-dispatch) | Starts a workflow |
@@ -303,8 +303,8 @@ gh arriba upload <FILE[#ALT]>... [OPTIONS]
 
 | Option | Does |
 |--------|------|
-| `--gist <ID\|URL>` | Pushes the images into this gist of yours, replacing files of the same name |
-| `--check-public` | Fails when a signed-out visitor cannot open an image |
+| `--gist <ID\|URL>` | Pushes the files, images or not, into this gist of yours, replacing files of the same name |
+| `--check-public` | Fails when a signed-out visitor cannot open a file |
 
 Prints the markdown that shows each image:
 
@@ -314,9 +314,10 @@ gh arriba pr reply 1234567890 "Fixed, it now renders like this. $img"
 ```
 
 - Takes PNG, JPEG, GIF, WebP, and SVG up to 10 MiB.
+- A gist takes any file up to 100 MiB. One that is not an image prints as a link, such as `[test.zip](…)`.
 - Needs write access to the repo, and cannot be undone. GitHub Enterprise Server has no upload.
 
-| Stored in | Who can see the image |
+| Stored in | Who can see it |
 |-----------|-----------------------|
 | A public repo | Everyone |
 | A private repo | Those who can read the repo |

@@ -1,4 +1,5 @@
-//! Upload images for use inline in comments and print the markdown that shows them.
+//! Upload images for use inline in comments, or with --gist any files, and print the markdown that
+//! shows or links them.
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Url;
@@ -24,6 +25,9 @@ const GIT_CREDENTIALS: [&str; 4] = [
 /// Largest image GitHub takes for use in a comment.
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 
+/// Largest file GitHub takes in a push, which bounds a file that is not an image in a gist.
+const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+
 /// Content type the endpoint expects for each image extension.
 const CONTENT_TYPES: &[(&str, &str)] = &[
     ("png", "image/png"),
@@ -34,14 +38,15 @@ const CONTENT_TYPES: &[(&str, &str)] = &[
     ("svg", "image/svg+xml"),
 ];
 
-/// A local image checked for upload.
+/// A local file checked for upload: an image, or with --gist any file.
 #[derive(Debug, PartialEq)]
 struct Image {
     /// The path as the user wrote it.
     path: String,
     /// File name the upload is stored under.
     name: String,
-    content_type: &'static str,
+    /// The image's content type, or none for a file that is not an image, which is linked.
+    content_type: Option<&'static str>,
     alt: String,
 }
 
@@ -60,7 +65,7 @@ pub fn run(ctx: &Ctx, args: UploadArgs) -> Result<()> {
     let images = args
         .files
         .iter()
-        .map(|a| Image::from_arg(a))
+        .map(|a| Image::from_arg(a, args.gist.is_some()))
         .collect::<Result<Vec<_>>>()?;
     if let Some(gist) = &args.gist {
         let mut uploaded = to_gist(ctx, gist, &images)?;
@@ -143,8 +148,8 @@ fn not_public(closed: &[String], repository: bool) -> anyhow::Error {
 }
 
 impl Image {
-    /// Check one `FILE[#ALT]` argument.
-    fn from_arg(arg: &str) -> Result<Self> {
+    /// Check one `FILE[#ALT]` argument. `any` takes a file that is not an image, as a gist does.
+    fn from_arg(arg: &str, any: bool) -> Result<Self> {
         let (path, alt) = split_file_arg(arg);
         if path.is_empty() {
             bail!("Pass a path to an image");
@@ -161,9 +166,6 @@ impl Image {
         if meta.len() == 0 {
             bail!("{path} is empty");
         }
-        if meta.len() > MAX_IMAGE_BYTES {
-            bail!("{path} is over the 10 MiB limit for images");
-        }
 
         let file = Path::new(path);
         let ext = file
@@ -171,21 +173,34 @@ impl Image {
             .and_then(|e| e.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let Some(&(_, content_type)) = CONTENT_TYPES.iter().find(|(e, _)| *e == ext) else {
-            let supported: Vec<&str> = CONTENT_TYPES.iter().map(|(e, _)| *e).collect();
-            bail!(
-                "{path} is not a supported image (supported: {})",
-                supported.join(", ")
-            );
-        };
+        let content_type = CONTENT_TYPES
+            .iter()
+            .find(|(e, _)| *e == ext)
+            .map(|&(_, t)| t);
+        match content_type {
+            Some(_) if meta.len() > MAX_IMAGE_BYTES => {
+                bail!("{path} is over the 10 MiB limit for images")
+            }
+            None if !any => {
+                let supported: Vec<&str> = CONTENT_TYPES.iter().map(|(e, _)| *e).collect();
+                bail!(
+                    "{path} is not a supported image (supported: {}), and other files upload only with --gist",
+                    supported.join(", ")
+                );
+            }
+            None if meta.len() > MAX_FILE_BYTES => {
+                bail!("{path} is over the 100 MiB limit for a file in a push")
+            }
+            _ => {}
+        }
         let name = file
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .with_context(|| format!("{path} has no file name"))?;
-        let alt = if alt.is_empty() {
-            default_alt(&name)
-        } else {
-            alt.to_string()
+        let alt = match (alt.is_empty(), content_type) {
+            (false, _) => alt.to_string(),
+            (true, Some(_)) => default_alt(&name),
+            (true, None) => name.clone(),
         };
         Ok(Self {
             path: path.to_string(),
@@ -197,13 +212,10 @@ impl Image {
 
     fn upload(&self, ctx: &Ctx, repository_id: u64) -> Result<Uploaded> {
         let bytes = fs::read(&self.path).with_context(|| format!("Cannot read {}", self.path))?;
-        let url = attachments::upload(
-            &ctx.client,
-            repository_id,
-            &self.name,
-            self.content_type,
-            bytes,
-        )?;
+        let content_type = self
+            .content_type
+            .with_context(|| format!("{} is not an image", self.path))?;
+        let url = attachments::upload(&ctx.client, repository_id, &self.name, content_type, bytes)?;
         Ok(Uploaded {
             path: self.path.clone(),
             markdown: self.markdown(&url),
@@ -212,8 +224,13 @@ impl Image {
         })
     }
 
+    /// An image shows inline, and any other file is a link to it.
     fn markdown(&self, url: &str) -> String {
-        format!("![{}]({url})", escape_alt(&self.alt))
+        let text = escape_alt(&self.alt);
+        match self.content_type {
+            Some(_) => format!("![{text}]({url})"),
+            None => format!("[{text}]({url})"),
+        }
     }
 }
 
@@ -254,13 +271,13 @@ fn escape_alt(alt: &str) -> String {
         .replace(['\r', '\n'], " ")
 }
 
-/// Push the images into the viewer's gist `arg` in one commit, and link each by its raw URL.
+/// Push the files into the viewer's gist `arg` in one commit, and link each by its raw URL.
 fn to_gist(ctx: &Ctx, arg: &str, images: &[Image]) -> Result<Vec<Uploaded>> {
-    // A gist is one flat directory, so two images of one name would land on the same file.
+    // A gist is one flat directory, so two files of one name would land on the same file.
     let mut names = HashSet::new();
     if let Some(image) = images.iter().find(|i| !names.insert(i.name.as_str())) {
         bail!(
-            "Two images are named {}, and a gist holds one file per name",
+            "Two files are named {}, and a gist holds one file per name",
             image.name
         );
     }
@@ -462,12 +479,12 @@ mod tests {
         let dir = Dir::new("from-arg");
         let path = dir.file("login.error.PNG", b"x");
 
-        let image = Image::from_arg(&path).unwrap();
+        let image = Image::from_arg(&path, false).unwrap();
         assert_eq!(image.name, "login.error.PNG");
-        assert_eq!(image.content_type, "image/png");
+        assert_eq!(image.content_type, Some("image/png"));
         assert_eq!(image.alt, "login error");
 
-        let image = Image::from_arg(&format!("{path}#The login error")).unwrap();
+        let image = Image::from_arg(&format!("{path}#The login error"), false).unwrap();
         assert_eq!(image.path, path);
         assert_eq!(image.alt, "The login error");
     }
@@ -475,7 +492,7 @@ mod tests {
     #[test]
     fn from_arg_refuses_what_cannot_upload() {
         let dir = Dir::new("refuse");
-        let err = |arg: &str| Image::from_arg(arg).unwrap_err().to_string();
+        let err = |arg: &str| Image::from_arg(arg, false).unwrap_err().to_string();
 
         let missing = dir.path("missing.png");
         assert_eq!(err(&missing), format!("Cannot read {missing}"));
@@ -487,7 +504,9 @@ mod tests {
         let text = dir.file("notes.txt", b"x");
         assert_eq!(
             err(&text),
-            format!("{text} is not a supported image (supported: png, jpg, jpeg, gif, webp, svg)")
+            format!(
+                "{text} is not a supported image (supported: png, jpg, jpeg, gif, webp, svg), and other files upload only with --gist"
+            )
         );
         // A sparse file is over the limit without writing 10 MiB.
         let big = dir.file("big.png", b"");
@@ -509,12 +528,49 @@ mod tests {
         let image = Image {
             path: "a.png".into(),
             name: "a.png".into(),
-            content_type: "image/png",
+            content_type: Some("image/png"),
             alt: "a](https://evil) [b\\\nc".into(),
         };
         assert_eq!(
             image.markdown("https://u/1"),
             r"![a\](https://evil) \[b\\ c](https://u/1)"
+        );
+    }
+
+    #[test]
+    fn a_gist_takes_any_file_and_links_it() {
+        let dir = Dir::new("any");
+        let zip = dir.file("test.skins.zip", b"PK");
+        let err = Image::from_arg(&zip, false).unwrap_err().to_string();
+        assert!(
+            err.ends_with("and other files upload only with --gist"),
+            "{err}"
+        );
+
+        let file = Image::from_arg(&zip, true).unwrap();
+        assert_eq!(file.content_type, None);
+        assert_eq!(file.alt, "test.skins.zip");
+        assert_eq!(
+            file.markdown("https://gist/raw/test.skins.zip"),
+            "[test.skins.zip](https://gist/raw/test.skins.zip)"
+        );
+        let named = Image::from_arg(&format!("{zip}#Test skins"), true).unwrap();
+        assert_eq!(named.markdown("https://u/2"), "[Test skins](https://u/2)");
+        // Images still show inline, and keep their limit.
+        let png = Image::from_arg(&dir.file("graph.png", b"x"), true).unwrap();
+        assert_eq!(png.markdown("https://u/3"), "![graph](https://u/3)");
+
+        // A sparse file is over the limit without writing 100 MiB.
+        let big = dir.file("big.bin", b"");
+        fs::File::options()
+            .write(true)
+            .open(&big)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            Image::from_arg(&big, true).unwrap_err().to_string(),
+            format!("{big} is over the 100 MiB limit for a file in a push")
         );
     }
 
@@ -722,7 +778,7 @@ mod tests {
     #[test]
     fn to_gist_refuses_the_gists_of_others() {
         let dir = Dir::new("gist-other");
-        let image = Image::from_arg(&dir.file("a.png", b"1")).unwrap();
+        let image = Image::from_arg(&dir.file("a.png", b"1"), false).unwrap();
         let mut server = Server::new();
         let gist = serve_gist(&mut server, "other");
         let viewer = serve_viewer(&mut server);
@@ -741,8 +797,8 @@ mod tests {
     fn to_gist_refuses_two_images_of_one_name() {
         let dir = Dir::new("gist-names");
         fs::create_dir(dir.path("b")).unwrap();
-        let first = Image::from_arg(&dir.file("a.png", b"1")).unwrap();
-        let second = Image::from_arg(&dir.file("b/a.png", b"2")).unwrap();
+        let first = Image::from_arg(&dir.file("a.png", b"1"), false).unwrap();
+        let second = Image::from_arg(&dir.file("b/a.png", b"2"), false).unwrap();
         let mut server = Server::new();
         let any = server.mock("GET", Matcher::Any).expect(0).create();
 
@@ -750,7 +806,7 @@ mod tests {
 
         assert_eq!(
             err.to_string(),
-            "Two images are named a.png, and a gist holds one file per name"
+            "Two files are named a.png, and a gist holds one file per name"
         );
         any.assert();
     }
@@ -788,7 +844,7 @@ mod tests {
         git(&root, &["clone", "--quiet", &remote, &clone]);
         configure(&clone);
 
-        let image = Image::from_arg(&dir.file("a.png", b"png")).unwrap();
+        let image = Image::from_arg(&dir.file("a.png", b"png"), false).unwrap();
         assert!(commit(Path::new(&clone), &[image]).unwrap());
         git(&clone, &["push", "--quiet", "origin", "HEAD"]);
         assert_eq!(
@@ -797,7 +853,7 @@ mod tests {
         );
 
         // The same bytes again leave nothing to commit.
-        let image = Image::from_arg(&dir.path("a.png")).unwrap();
+        let image = Image::from_arg(&dir.path("a.png"), false).unwrap();
         assert!(!commit(Path::new(&clone), &[image]).unwrap());
     }
 }
