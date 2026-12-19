@@ -50,6 +50,9 @@ struct Uploaded {
     path: String,
     url: String,
     markdown: String,
+    /// Whether a signed-out visitor can open the URL, when --check-public asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public: Option<bool>,
 }
 
 pub fn run(ctx: &Ctx, args: UploadArgs) -> Result<()> {
@@ -60,23 +63,37 @@ pub fn run(ctx: &Ctx, args: UploadArgs) -> Result<()> {
         .map(|a| Image::from_arg(a))
         .collect::<Result<Vec<_>>>()?;
     if let Some(gist) = &args.gist {
-        let uploaded = to_gist(ctx, gist, &images)?;
+        let mut uploaded = to_gist(ctx, gist, &images)?;
+        let mut closed = Vec::new();
+        for u in &mut uploaded {
+            if args.check_public {
+                closed.extend(check_public(ctx, u));
+            }
+        }
         if ctx.json {
-            return output::print_json(&uploaded);
+            output::print_json(&uploaded)?;
+        } else {
+            for u in &uploaded {
+                println!("{}", u.markdown);
+            }
         }
-        for u in &uploaded {
-            println!("{}", u.markdown);
-        }
-        return Ok(());
+        return match closed.is_empty() {
+            true => Ok(()),
+            false => Err(not_public(&closed, false)),
+        };
     }
     let id = attachments::target(&ctx.client, &ctx.repo()?)?;
 
     // What uploaded before a failure is still reported, since nothing else records its URL.
     let mut uploaded = Vec::new();
     let mut failure = None;
+    let mut closed = Vec::new();
     for image in &images {
         match image.upload(ctx, id) {
-            Ok(u) => {
+            Ok(mut u) => {
+                if args.check_public {
+                    closed.extend(check_public(ctx, &mut u));
+                }
                 if !ctx.json {
                     println!("{}", u.markdown);
                 }
@@ -93,8 +110,36 @@ pub fn run(ctx: &Ctx, args: UploadArgs) -> Result<()> {
     }
     match failure {
         Some(e) => Err(e),
+        None if !closed.is_empty() => Err(not_public(&closed, true)),
         None => Ok(()),
     }
+}
+
+/// Record whether a signed-out visitor can open the upload's URL. Returns the file and the
+/// reason when one cannot.
+fn check_public(ctx: &Ctx, u: &mut Uploaded) -> Option<String> {
+    let reason = match ctx.client.public_status(&u.url) {
+        Ok(status) if (200..300).contains(&status) => None,
+        Ok(status) => Some(format!("HTTP {status}")),
+        Err(e) => Some(format!("{e:#}")),
+    };
+    u.public = Some(reason.is_none());
+    reason.map(|r| format!("{} ({r})", u.path))
+}
+
+/// The error for uploads a signed-out visitor cannot open. Their URLs were printed, since an
+/// upload cannot be undone.
+fn not_public(closed: &[String], repository: bool) -> anyhow::Error {
+    let hint = match repository {
+        true => {
+            ". An image of a private repository shows only to its readers, and --gist shares one by link"
+        }
+        false => "",
+    };
+    anyhow!(
+        "Signed-out visitors cannot open {}{hint}",
+        closed.join(", ")
+    )
 }
 
 impl Image {
@@ -163,6 +208,7 @@ impl Image {
             path: self.path.clone(),
             markdown: self.markdown(&url),
             url,
+            public: None,
         })
     }
 
@@ -249,6 +295,7 @@ fn to_gist(ctx: &Ctx, arg: &str, images: &[Image]) -> Result<Vec<Uploaded>> {
                 path: image.path.clone(),
                 markdown: image.markdown(&url),
                 url,
+                public: None,
             })
         })
         .collect()
@@ -497,6 +544,7 @@ mod tests {
             UploadArgs {
                 files: vec![first, format!("{second}#Second")],
                 gist: None,
+                check_public: false,
             },
         )
         .unwrap();
@@ -504,6 +552,53 @@ mod tests {
         get.assert();
         one.assert();
         two.assert();
+    }
+
+    #[test]
+    fn check_public_fails_after_printing_what_signed_out_visitors_cannot_open() {
+        let dir = Dir::new("public");
+        let open = dir.file("open.png", b"1");
+        let closed = dir.file("closed.png", b"2");
+        let mut server = Server::new();
+        serve_repo(&mut server);
+        let base = server.url();
+        for (name, id) in [("open.png", 1), ("closed.png", 2)] {
+            server
+                .mock("POST", "/user-attachments/assets")
+                .match_query(Matcher::UrlEncoded("name".into(), name.into()))
+                .with_body(json!({ "url": format!("{base}/assets/{id}") }).to_string())
+                .create();
+        }
+        let mut signed_out = |path: &str, status: usize| {
+            server
+                .mock("GET", path)
+                .match_header("authorization", Matcher::Missing)
+                .match_header("range", "bytes=0-0")
+                .with_status(status)
+                .expect(1)
+                .create()
+        };
+        let ok = signed_out("/assets/1", 206);
+        let missing = signed_out("/assets/2", 404);
+
+        let err = run(
+            &ctx(&server, true),
+            UploadArgs {
+                files: vec![open, closed.clone()],
+                gist: None,
+                check_public: true,
+            },
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string().starts_with(&format!(
+                "Signed-out visitors cannot open {closed} (HTTP 404). An image of a private"
+            )),
+            "{err}"
+        );
+        ok.assert();
+        missing.assert();
     }
 
     #[test]
@@ -520,6 +615,7 @@ mod tests {
             UploadArgs {
                 files: vec![good, bad.clone()],
                 gist: None,
+                check_public: false,
             },
         )
         .unwrap_err();
@@ -552,6 +648,7 @@ mod tests {
             UploadArgs {
                 files: vec![first, second],
                 gist: None,
+                check_public: false,
             },
         )
         .unwrap_err();
