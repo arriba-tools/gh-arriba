@@ -235,6 +235,8 @@ It takes only your own gists, and replaces a file of the same name:
 img=$(gh arriba upload --gist https://gist.github.com/me/0123abcd './graph.svg#Throughput')
 ```
 
+A gist also takes files that are not images, such as a zip or a log, and prints a link to each.
+
 Add `--check-public` when the markdown goes where signed-out readers see it. It fails, after printing
 the markdown, when a URL does not open without signing in.
 
