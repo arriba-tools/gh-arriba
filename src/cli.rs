@@ -79,6 +79,9 @@ pub struct UploadArgs {
     /// Push the images into this gist of yours, replacing files of the same name
     #[arg(long, value_name = "ID|URL")]
     pub gist: Option<String>,
+    /// Fail when a signed-out visitor cannot open an upload's URL, after printing it
+    #[arg(long)]
+    pub check_public: bool,
 }
 
 #[derive(Subcommand)]

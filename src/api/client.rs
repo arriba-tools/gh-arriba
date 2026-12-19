@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, bail};
 use reqwest::Method;
 use reqwest::blocking::{Client as Http, RequestBuilder, Response};
-use reqwest::header::{CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LINK};
+use reqwest::header::{
+    CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LINK, RANGE,
+};
 use serde_json::{Value, json};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -280,6 +282,18 @@ impl Client {
 
     pub fn delete(&self, path: &str) -> Result<Value> {
         parse_json(self.send(Method::DELETE, path, None)?)
+    }
+
+    /// The status a signed-out visitor gets for `url` after redirects. It asks for one byte, so a
+    /// large file isn't downloaded.
+    pub fn public_status(&self, url: &str) -> Result<u16> {
+        let resp = self
+            .http
+            .get(url)
+            .header(RANGE, "bytes=0-0")
+            .send()
+            .with_context(|| format!("GET {url} failed"))?;
+        Ok(resp.status().as_u16())
     }
 
     /// POST raw bytes to a path on the uploads host, with `query` as its parameters.

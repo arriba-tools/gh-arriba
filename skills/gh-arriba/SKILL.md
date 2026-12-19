@@ -234,6 +234,9 @@ It takes only your own gists, and replaces a file of the same name:
 img=$(gh arriba upload --gist https://gist.github.com/me/0123abcd './graph.svg#Throughput')
 ```
 
+Add `--check-public` when the markdown goes where signed-out readers see it. It fails, after printing
+the markdown, when a URL does not open without signing in.
+
 ## Other Commands
 
 | Command | Description |

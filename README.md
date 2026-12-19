@@ -137,6 +137,10 @@ and linked by raw URLs that anyone with the gist's link can open. The raw URLs f
 latest revision, so a later upload of the same name updates every page that shows it, after up to
 five minutes of caching.
 
+`--check-public` fetches each URL as a signed-out visitor would, after printing it, and fails when
+one does not open, as an image of a private repository does not. This catches a broken image before
+it goes into a public comment or gist.
+
 ### Workflows and releases
 
 | Command | Description |
