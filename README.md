@@ -13,7 +13,6 @@ agents can drive the same workflows a person runs by hand.
 ## Contents
 
 - [Install](#install)
-- [Use with Claude](#use-with-claude)
 - [Usage](#usage)
   - [Pull requests](#pull-requests)
   - [Uploads](#uploads)
@@ -29,6 +28,7 @@ agents can drive the same workflows a person runs by hand.
   - [Exit status](#exit-status)
 - [Examples](#examples)
 - [Authentication](#authentication)
+- [Use with Claude](#use-with-claude)
 - [Development](#development)
 - [License](#license)
 
@@ -39,45 +39,6 @@ gh extension install arriba-tools/gh-arriba
 ```
 
 Upgrade with `gh extension upgrade arriba`.
-
-## Use with Claude
-
-`gh arriba --skill` prints a guide written for coding agents: the commands, how to wait on CI
-without polling, and what each exit status means. It always describes the installed version.
-
-Longer procedures ship as skills of their own, served through the flags of the
-[Skillflag](https://github.com/osolmaz/skillflag) convention:
-
-| Command | Prints |
-|---------|--------|
-| `gh arriba --skill list` | Each skill's ID and summary, or with `--json` its version and digest too |
-| `gh arriba --skill show <ID>` | One skill's `SKILL.md` |
-| `gh arriba --skill export <ID>` | One skill's directory as a tar stream |
-
-| Skill | Use |
-|-------|-----|
-| `gh-arriba` | The guide to the commands, which `--skill` alone prints |
-| `dependabot-merge` | Review and merge Dependabot PRs with the user, one at a time |
-| `dependabot-triage` | Triage Dependabot security alerts with the user, one at a time |
-
-An agent reads a skill with `show`. To install one instead, unpack an export into the agent's
-skills directory, or pipe it to a Skillflag installer:
-
-```
-mkdir -p ~/.claude/skills
-gh arriba --skill export dependabot-merge | tar -x -C ~/.claude/skills
-```
-
-An installed copy does not follow the extension, so export it again after an upgrade.
-
-Add this line to `~/.claude/CLAUDE.md` so Claude Code reaches for `gh arriba` where `gh` falls
-short:
-
-```
-* Use `gh arriba` for what `gh` lacks, such as waiting on CI, PR review threads, pending reviews, CI reruns, job logs, releases, and Dependabot. Run `gh arriba --skill` for a guide to the commands.
-```
-
-To hear when Claude Code needs you, see [Claude Code notifications](#claude-code-notifications).
 
 ## Usage
 
@@ -561,6 +522,45 @@ make test; gh arriba notify "tests done"
 
 Uses the token from `gh auth token`, falling back to `GH_TOKEN` or `GITHUB_TOKEN`. Set
 `GH_HOST` to target GitHub Enterprise Server.
+
+## Use with Claude
+
+`gh arriba --skill` prints a guide written for coding agents: the commands, how to wait on CI
+without polling, and what each exit status means. It always describes the installed version.
+
+Longer procedures ship as skills of their own, served through the flags of the
+[Skillflag](https://github.com/osolmaz/skillflag) convention:
+
+| Command | Prints |
+|---------|--------|
+| `gh arriba --skill list` | Each skill's ID and summary, or with `--json` its version and digest too |
+| `gh arriba --skill show <ID>` | One skill's `SKILL.md` |
+| `gh arriba --skill export <ID>` | One skill's directory as a tar stream |
+
+| Skill | Use |
+|-------|-----|
+| `gh-arriba` | The guide to the commands, which `--skill` alone prints |
+| `dependabot-merge` | Review and merge Dependabot PRs with the user, one at a time |
+| `dependabot-triage` | Triage Dependabot security alerts with the user, one at a time |
+
+An agent reads a skill with `show`. To install one instead, unpack an export into the agent's
+skills directory, or pipe it to a Skillflag installer:
+
+```
+mkdir -p ~/.claude/skills
+gh arriba --skill export dependabot-merge | tar -x -C ~/.claude/skills
+```
+
+An installed copy does not follow the extension, so export it again after an upgrade.
+
+Add this line to `~/.claude/CLAUDE.md` so Claude Code reaches for `gh arriba` where `gh` falls
+short:
+
+```
+* Use `gh arriba` for what `gh` lacks, such as waiting on CI, PR review threads, pending reviews, CI reruns, job logs, releases, and Dependabot. Run `gh arriba --skill` for a guide to the commands.
+```
+
+To hear when Claude Code needs you, see [Claude Code notifications](#claude-code-notifications).
 
 ## Development
 
