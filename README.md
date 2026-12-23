@@ -7,30 +7,31 @@
 A GitHub CLI extension for the chores `gh` doesn't cover: review threads, pending reviews,
 CI retries, signed rebases, releases, and Dependabot.
 
-Every command takes `--json`, and every prompt has a flag that answers it, so scripts and coding
-agents can drive the same workflows a person runs by hand.
-
-## Contents
+```
+gh arriba pr threads                                              # unresolved review comments
+gh arriba pr failures                                             # why CI failed
+git push && gh arriba pr checks --sha HEAD --wait --fail-fast     # push, then wait for CI
+```
 
 - [Install](#install)
-- [Usage](#usage)
-  - [Pull requests](#pull-requests)
-  - [Uploads](#uploads)
-  - [Workflows and releases](#workflows-and-releases)
-  - [Issues](#issues)
-  - [Repositories](#repositories)
-  - [Dependabot](#dependabot)
-  - [Runners](#runners)
-  - [Worktrees and branches](#worktrees-and-branches)
-  - [Notifications](#notifications)
-  - [Inbox](#inbox)
-  - [Options](#options)
-  - [Exit status](#exit-status)
-- [Examples](#examples)
+- [Commands](#commands)
+  - Reviews: [pr threads](#pr-threads), [pr reply](#pr-reply), [pr resolve](#pr-resolve),
+    [pr comment](#pr-comment), [pr review](#pr-review), [pr apply](#pr-apply), [pr dump](#pr-dump)
+  - Pull requests: [pr checks](#pr-checks), [pr wait](#pr-wait), [pr failures](#pr-failures),
+    [pr retry](#pr-retry), [pr rebase](#pr-rebase), [pr reviewers](#pr-reviewers),
+    [pr labels](#pr-labels), [upload](#upload)
+  - Actions: [run logs](#run-logs), [run watch](#run-watch), [run dispatch](#run-dispatch),
+    [run artifacts](#run-artifacts), [run caches](#run-caches), [run stats](#run-stats),
+    [release](#release), [runners](#runners)
+  - Waiting on others: [issue watch](#issue-watch), [repo watch](#repo-watch)
+  - Upkeep: [dependabot](#dependabot), [worktree](#worktree), [branch prune](#branch-prune),
+    [inbox clean](#inbox-clean)
+  - Notifications: [notify](#notify), [notify watch](#notify-watch)
+- [Options for every command](#options-for-every-command)
+- [Exit status](#exit-status)
 - [Authentication](#authentication)
 - [Use with Claude](#use-with-claude)
 - [Development](#development)
-- [License](#license)
 
 ## Install
 
@@ -40,247 +41,104 @@ gh extension install arriba-tools/gh-arriba
 
 Upgrade with `gh extension upgrade arriba`.
 
-## Usage
+## Commands
+
+| Command | Does |
+|---------|------|
+| [`pr threads`](#pr-threads) | Lists unresolved review threads |
+| [`pr reply`](#pr-reply) | Replies to a review comment |
+| [`pr resolve`](#pr-resolve) | Resolves review threads, or reopens them |
+| [`pr comment`](#pr-comment) | Shows or edits one comment |
+| [`pr review`](#pr-review) | Builds up a review with inline comments, then submits it |
+| [`pr apply`](#pr-apply) | Applies reviewers' suggestions to your files |
+| [`pr dump`](#pr-dump) | Writes the whole discussion as text |
+| [`pr checks`](#pr-checks) | Shows a PR's state and checks, and can wait for them |
+| [`pr wait`](#pr-wait) | Waits for a merge, a close, or a review |
+| [`pr failures`](#pr-failures) | Shows why checks failed |
+| [`pr retry`](#pr-retry) | Reruns failed checks |
+| [`pr rebase`](#pr-rebase) | Rebases a PR, signed |
+| [`pr reviewers`](#pr-reviewers) | Suggests reviewers, and requests them |
+| [`pr labels`](#pr-labels) | Suggests labels, and adds or removes them |
+| [`upload`](#upload) | Uploads images to show in comments |
+| [`run logs`](#run-logs) | Downloads job logs |
+| [`run watch`](#run-watch) | Follows runs until they finish |
+| [`run dispatch`](#run-dispatch) | Starts a workflow |
+| [`run artifacts`](#run-artifacts) | Lists, downloads, or deletes artifacts |
+| [`run caches`](#run-caches) | Shows what fills the Actions cache, or deletes it |
+| [`run stats`](#run-stats) | Shows how often each job passes, and how long it takes |
+| [`release`](#release) | Runs the repo's release workflow with a new version |
+| [`runners`](#runners) | Lists self-hosted runners and what they run |
+| [`issue watch`](#issue-watch) | Waits for comments on an issue, or for issues with a label |
+| [`repo watch`](#repo-watch) | Waits for files to land on a branch |
+| [`dependabot`](#dependabot) | Merges and rebases Dependabot's PRs, and handles its alerts |
+| [`worktree`](#worktree) | Lists, adds, and removes worktrees by PR |
+| [`branch prune`](#branch-prune) | Deletes branches of merged and closed PRs |
+| [`inbox clean`](#inbox-clean) | Clears finished PRs and issues out of your inbox |
+| [`notify`](#notify) | Shows a desktop notification |
+| [`notify watch`](#notify-watch) | Shows one for each new thread in your GitHub inbox |
+
+`PR` is a number, URL, `owner/repo#N`, or branch. It is the current branch's PR when left out.
+
+`config` has moved to [gh roam](https://github.com/arriba-tools/gh-roam).
+
+### pr threads
 
 ```
-gh arriba [options] <command>
+gh arriba pr threads [PR] [OPTIONS]
 ```
 
-### Pull requests
+| Option | Shows |
+|--------|-------|
+| `--humans` | Only threads people started |
+| `--bots` | Only those of Copilot, CodeRabbit, and other bots |
+| `--author <LOGIN>` | Only this reviewer's, or yours with `@me` |
+| `--since-last-review` | Only threads opened or updated since your last review |
+| `--resolved` | Resolved threads too |
+| `--outdated` | Outdated threads too |
+| `--review-bodies` | CodeRabbit's findings that are in a review's text too |
 
-| Command | Description |
-|---------|-------------|
-| `pr threads [PR]` | List unresolved review threads from humans and bots |
-| `pr reply <ID> [BODY]` | Reply to a review comment or thread, body from stdin with `-` |
-| `pr resolve <ID>...` | Resolve or unresolve (`--undo`) review threads |
-| `pr comment show <URL\|ID>` | Print one review comment, issue comment, or review by its link or ID |
-| `pr comment edit <URL\|ID> [BODY]` | Replace the body of a comment or review you posted, body from stdin with `-` |
-| `pr review lines [PR]` | Print the diff line ranges that accept inline comments |
-| `pr review add [PR] <PATH:LINE[-END]> [BODY]` | Add an inline comment to your pending review |
-| `pr review show [PR]` | Print the comments in your pending review |
-| `pr review submit [PR]` | Submit your pending review as comment, approve, or request changes |
-| `pr review discard [PR]` | Delete your pending review |
-| `pr apply [PR]` | Apply reviewers' suggestion blocks to the working tree |
-| `pr dump [PR]` | Write the discussion as grep-friendly text, including PR reports with `--artifacts` |
-| `pr checks [PR]...` | Summarize state, mergeability, reviews, and checks, failing when a check failed |
-| `pr wait [PR]` | Wait until the PR is merged or closed or gets a review, or only some of those with `--for`, and print what happened |
-| `pr retry [PR]` | Rerun failed and cancelled checks on a PR, on all your PRs with `--mine`, or on every open PR with `--all`, or only the jobs `--job` names |
-| `pr failures [PR]` | Show failed checks with their failed steps and error lines, or `--grep` matches, saving full logs |
-| `pr rebase [PR]` | Rebase onto the base branch, signed locally or server-side with `--remote` |
-| `pr reviewers [PR]` | Suggest reviewers from top contributors and request one with `--add` |
-| `pr labels [PR]` | List the repo's labels, `--suggest` some for the PR, and `--add` or `--remove` them by close match |
-
-`PR` is a number, URL, `owner/repo#N`, or branch. It defaults to the PR for the current branch.
-`ID` in `pr reply` and `pr resolve` is a comment ID, a `#discussion_r` comment link, or a
-`PRRT_` thread ID.
-
-`pr wait` exits as `issue watch` does: 0 after printing what happened, 3 when nothing did before
-`--timeout`, and 4 when GitHub stayed out of reach for `--offline` minutes. A PR already merged or
-closed ends it at once, and a merge counts as a close. A review counts only when it arrives during
-the wait, and your own never does, replies to review threads included, as GitHub records each reply
-as a review. Both of its reads are conditional, so an unchanged PR costs nothing against the rate
-limit.
-
-### Uploads
-
-| Command | Description |
-|---------|-------------|
-| `upload <FILE[#ALT]>...` | Upload images for use inline in comments and print the markdown that shows them |
-| `upload --gist <ID\|URL> <FILE[#ALT]>...` | Push images into one of your gists and print the markdown that shows them |
-
-Each image is stored against the repository from `-R` or the working directory, which needs write
-access. PNG, JPEG, GIF, WebP, and SVG images up to 10 MiB are accepted. An upload cannot be undone,
-and GitHub Enterprise Server has no upload endpoint.
-
-An image stored against a private repository shows only to those who can read the repository. With
-`--gist`, the images are committed to the gist's git repository, replacing files of the same name,
-and linked by raw URLs that anyone with the gist's link can open. The raw URLs follow the gist's
-latest revision, so a later upload of the same name updates every page that shows it, after up to
-five minutes of caching.
-
-`--check-public` fetches each URL as a signed-out visitor would, after printing it, and fails when
-one does not open, as an image of a private repository does not. This catches a broken image before
-it goes into a public comment or gist.
-
-### Workflows and releases
-
-| Command | Description |
-|---------|-------------|
-| `run logs <RUN_OR_JOB>` | Download job logs to files for searching, picking jobs by name with `--job` and printing error lines with `--errors` or matches with `--grep` |
-| `run watch [RUN]...` | Follow runs until their jobs finish, by default every run for the local HEAD |
-| `run dispatch <WORKFLOW>` | Dispatch any workflow with `-f` inputs, printing its run and following it with `--watch` |
-| `run artifacts [RUN]...` | List artifacts with size and expiry for runs, a commit, a branch, or a PR, download them with `--download`, or delete old ones with `--prune` |
-| `run caches` | Show Actions cache usage against the repo's 10 GB limit, grouped by ref and key, or delete caches with `--prune` |
-| `run stats` | Show each job's pass rate, flaky re-runs, and median and p90 run time over a branch's recent runs, one workflow with `-w` |
-| `release` | Dispatch the repo's release workflow with a version bump, previewing with `--dry-run` |
-
-### Issues
-
-| Command | Description |
-|---------|-------------|
-| `issue watch <NUMBER>` | Wait for new comments on an issue or PR and print them, filtered with `--match` and `--not-match` |
-| `issue watch --label <LABEL>` | Wait for open issues with a label and print them, skipping ones that also have `--not-label` |
-
-`issue watch` exits 0 after printing what arrived, 3 when nothing arrived before `--timeout`, and 4
-when GitHub stayed out of reach for `--offline` minutes (15 by default). While it is out of reach
-the pause between polls doubles from `--interval` up to 5 minutes, and a good poll ends the outage.
-An unchanged issue costs nothing against the rate limit, so the default 15 second interval is safe
-to leave running.
-
-With `--state KEY` the watch remembers what was acknowledged. Printing a comment does not
-acknowledge it. Restart with the `--ack` the command printed once the comments are handled, so a
-caller that stops first sees them again. The first run under a key looks back 24 hours, and a watch
-without `--state` reports only what arrives while it waits.
-
-### Repositories
-
-| Command | Description |
-|---------|-------------|
-| `repo watch` | Wait for commits that add or change files on a branch and print the files, under `--path` and filtered by contents with `--match`, `--not-match` and `--re` |
-
-`repo watch` watches the default branch unless `--branch` names another. It exits with the same
-statuses as `issue watch`, and an unchanged branch costs nothing against the rate limit.
-
-With `--re PATH` it waits only for files with a `re:` line naming `PATH`, the replies to the
-message at that path. Repeat it to wait on replies to several messages.
-
-With `--state KEY` the watch remembers the commit it reached. Printing a file does not acknowledge
-it. Restart with the `--ack` the command printed once the files are handled. Commits that bring
-nothing wanted are passed over without an acknowledgement. The first run under a key starts at the
-newest commit at least 24 hours old, and a watch without `--state` reports only what arrives while
-it waits. GitHub lists at most 300 changed files between two commits.
-
-### Dependabot
-
-| Command | Description |
-|---------|-------------|
-| `dependabot list` | Group open PRs into ready, needs rebase, and blocked, with lock-step sets |
-| `dependabot merge [PR]...` | Approve and merge PRs, singly or as a lock-step group |
-| `dependabot rebase [PR]...` | Ask Dependabot to rebase PRs |
-| `dependabot alerts` | List open security alerts with their fix PR |
-| `dependabot dismiss <ALERT>...` | Dismiss alerts with a reason |
-
-### Runners
-
-| Command | Description |
-|---------|-------------|
-| `runners` | List the repo's self-hosted runners with status, labels, and the job each busy one runs |
-| `runners --org <ORG>` | List the organization's runners, scanning its repos for their jobs |
-| `runners --queued` | Also list jobs waiting for a runner and how long they have waited |
-| `runners --from-jobs` | Infer runners from the jobs of recent runs, without admin access |
-
-Listing runners needs admin access: for an organization, an org admin token with the `admin:org`
-scope (`gh auth refresh -s admin:org`). Without it, `runners` falls back to `--from-jobs`.
-
-### Worktrees and branches
-
-| Command | Description |
-|---------|-------------|
-| `worktree list` | List worktrees with their PR, its state and checks, and uncommitted or unpushed work |
-| `worktree prune` | Remove worktrees of your PRs that merged or closed, and their branches, keeping any with unpushed work |
-| `worktree add <PR> [DIR]` | Check one of your PRs out into a new worktree beside the main one, or print the one it already has |
-| `branch prune` | Delete local branches of your PRs that merged or closed that no worktree has checked out, keeping any with unpushed commits |
-
-`branch prune` never deletes the default branch, and leaves a branch checked out in a worktree to
-`worktree prune`.
-
-### Notifications
-
-| Command | Description |
-|---------|-------------|
-| `notify <message>` | Show a desktop notification, subtitled and grouped by the git root unless `--subtitle` or `--group` say otherwise |
-| `notify --hook` | Show the notification a Claude Code or Codex hook describes in the JSON it gets on stdin |
-| `notify watch` | Poll your GitHub inbox and show a desktop notification for each new thread, until stopped |
-| `notify watch --install` | Start the watch with the options given, now and at every login, on macOS and Linux |
-| `notify watch --uninstall` | Stop the watch that starts at login, and stop starting it |
-
-`--install` registers a LaunchAgent on macOS, logging to `~/Library/Logs/gh-arriba-notify-watch.log`,
-or a systemd user service on Linux, logging to the journal. Either one restarts the watch a minute
-after it exits, as when the first poll runs before the network is up, and runs it with the `PATH`
-you installed from so it finds `gh` and the notifier. Run `--install` again to change the options.
-When [Claude Code](#claude-code-notifications) or [Codex](#codex-notifications) is set up without
-the hooks that run `notify`, `--install` also offers to add them, and `--uninstall` offers to remove
-them. `--yes` answers both.
-
-On macOS with [terminal-notifier](https://github.com/julienXX/terminal-notifier), clicking a
-`notify <message>` notification returns to where it ran: the Ghostty 1.3+ terminal, the Terminal tab,
-or the VS Code window. VS Code is matched by the window the Claude Code extension serves, or else by
-the open folder that holds the working directory. Other apps only come to the front.
-
-Notifications carry the GitHub mark. A macOS notification's icon is its sender's, so `notify`
-makes a copy of terminal-notifier.app named gh arriba in `~/Library/Application Support/gh-arriba`,
-which macOS asks you to allow the first time and lists in System Settings > Notifications. Until it
-is allowed, the installed terminal-notifier shows the notification instead, so if you refused, turn
-gh arriba on there.
-
-macOS hides notifications after a few seconds by default. To keep them until dismissed, set
-gh arriba to Persistent in System Settings > Notifications (Alerts on older macOS).
-
-#### Claude Code notifications
-
-`notify watch --install` offers a Notification hook in `~/.claude/settings.json` that tells you when
-Claude Code needs you. With terminal-notifier installed, clicking the notification returns to its
-terminal or VS Code window.
-
-#### Codex notifications
-
-`notify watch --install` also offers hooks in `~/.codex/hooks.json` that notify when Codex needs your
-approval and when it finishes a turn. Codex has no hook for when it asks you a question. It runs a
-hook only after you trust it, so open `/hooks` in Codex after adding them. The hooks run in the
-background, which Codex supports from 0.148.0, as earlier releases skip them.
-
-### Inbox
-
-| Command | Description |
-|---------|-------------|
-| `inbox clean` | Mark done the inbox threads whose PR or issue merged or closed, or whose repo is gone, previewing with `--dry-run` |
-
-Marking a thread done moves it to the Done tab without unsubscribing, and new activity brings it
-back. Pass `-R owner/repo` to clean one repo's threads.
-
-### Options
-
-| Option | Description |
-|--------|-------------|
-| `-R`, `--repo <OWNER/REPO>` | Target repository (default: current repo) |
-| `--json` | Print machine-readable JSON |
-| `-y`, `--yes` | Skip confirmation prompts |
-| `--skill [<REQUEST> <ID>]` | Print a guide for AI agents, or the bundled skills with `list`, `show ID`, or `export ID` |
-| `-h`, `--help` | Print help for any command |
-| `-V`, `--version` | Print version information |
-
-### Exit status
-
-| Status | Meaning |
-|--------|---------|
-| 0 | The command did what it was asked |
-| 1 | It failed, as when a check or a job failed |
-| 2 | The arguments were wrong |
-| 3 | A wait reached its `--timeout` first |
-| 4 | GitHub stayed out of reach, from `issue watch`, `repo watch`, and `pr wait` |
-| 5 | A PR was merged or closed while `pr checks` waited on its checks |
-
-`pr checks --wait`, `pr checks --sha`, `run watch`, `run dispatch --watch`, and `release --watch`
-exit 3 on a timeout, so a script can tell a wait that ran out of time from a failed check. A check
-or job that failed before the timeout still exits 1.
-
-`pr checks --wait` stops waiting on a PR that is merged or closed while it waits, and prints
-`#N merged` or `#N closed`. It exits 5 when that PR had checks pending at the time. A PR already
-merged or closed when the wait starts is waited on like any other, so its last checks can still
-be followed. `--sha` exits 5 at once when the PR is merged or closed at another head, since the
-head no longer moves.
-
-## Examples
-
-Work through review feedback on the current branch's PR:
+### pr reply
 
 ```
-gh arriba pr threads
-gh arriba pr apply --thread PRRT_kwDOAbc123
-echo "Fixed." | gh arriba pr reply 1234567890 --resolve
+gh arriba pr reply <ID> [BODY] [--resolve]
 ```
 
-Build up a review with inline comments, then submit it:
+| Option | Does |
+|--------|------|
+| `--resolve` | Resolves the thread after replying |
+
+`ID` is a comment's ID or link, or a thread's `PRRT_` ID. Without `BODY`, the text comes from stdin.
+
+```
+gh arriba pr reply 1234567890 "Fixed." --resolve
+```
+
+### pr resolve
+
+```
+gh arriba pr resolve <ID>... [--undo]
+```
+
+| Option | Does |
+|--------|------|
+| `--undo` | Reopens the threads instead |
+
+### pr comment
+
+| Command | Does |
+|---------|------|
+| `pr comment show <URL\|ID>` | Prints a review comment, an issue comment, or a review |
+| `pr comment edit <URL\|ID> [BODY]` | Replaces the text of one you posted, from stdin without `BODY` |
+
+### pr review
+
+| Command | Does |
+|---------|------|
+| `pr review lines [PR]` | Prints the lines that accept comments |
+| `pr review add [PR] <PATH:LINE[-END]> [BODY]` | Adds a comment to your pending review, on the new side or with `--side left` the old one |
+| `pr review show [PR]` | Prints your pending review |
+| `pr review submit [PR]` | Submits it, with `--event` as `comment`, `approve`, or `request-changes`, and a `--body` |
+| `pr review discard [PR]` | Deletes it |
 
 ```
 gh arriba pr review lines 42
@@ -288,235 +146,566 @@ gh arriba pr review add 42 src/inflate.c:120-124 "This drops the window check."
 gh arriba pr review submit 42 --event request-changes --body "See inline comments."
 ```
 
-Upload a screenshot and show it in a reply:
+### pr apply
+
+```
+gh arriba pr apply [PR] [OPTIONS]
+```
+
+| Option | Does |
+|--------|------|
+| `--thread <ID>` | Applies only the suggestions of this thread |
+| `--dry-run` | Prints the changes, and writes nothing |
+
+### pr dump
+
+```
+gh arriba pr dump [PR] [OPTIONS]
+```
+
+| Option | Does |
+|--------|------|
+| `-o`, `--out <FILE>` | Writes to this file instead of stdout |
+| `--artifacts` | Includes the reports on the PR's [Artifacts tab](https://docs.github.com/en/pull-requests/reference/pull-request-artifacts) |
+
+Markdown reports print in full, and HTML ones as links. Each says whether it is for the PR's head
+commit. For the files a workflow uploaded, use [`run artifacts --pr`](#run-artifacts).
+
+### pr checks
+
+```
+gh arriba pr checks [PR]... [OPTIONS]
+```
+
+| Option | Does |
+|--------|------|
+| `--wait` | Waits until no check is pending, and prints each as it finishes |
+| `--sha <SHA>` | First waits until this commit is the PR's head, as after a push |
+| `--fail-fast` | Stops waiting as soon as a check fails |
+| `--timeout <MINS>` | Gives up after this long, 30 by default |
+| `--interval <SECS>` | Seconds between polls, 20 by default |
+| `--notify` | Shows a desktop notification when the wait ends |
+
+```
+git push && gh arriba pr checks --sha HEAD --wait --fail-fast
+```
+
+| Exit | Meaning |
+|------|---------|
+| 0 | No check failed |
+| 1 | A check failed |
+| 3 | `--timeout` passed with checks pending |
+| 5 | The PR was merged or closed with checks pending, or at another head than `--sha` |
+
+A PR that was merged or closed before the wait is still waited on, so you can follow its last checks.
+
+### pr wait
+
+```
+gh arriba pr wait [PR] [OPTIONS]
+```
+
+| Option | Does |
+|--------|------|
+| `--for <EVENT>` | Waits only for `merged`, `closed`, or `review`, comma-separated |
+| `--timeout <MINS>` | Gives up after this long and exits 3, 110 by default |
+| `--interval <SECS>` | Seconds between polls, 15 by default |
+| `--offline <MINS>` | Exits 4 once GitHub is out of reach for this long, 15 by default |
+
+- Prints what happened. A PR that is already merged or closed ends the wait at once.
+- Only a review that arrives during the wait counts, and never your own.
+- A merge counts as a close.
+
+### pr failures
+
+```
+gh arriba pr failures [PR] [OPTIONS]
+```
+
+| Option | Does |
+|--------|------|
+| `--job <PATTERN>` | Only checks whose name contains this. Can be repeated |
+| `--grep <REGEX>` | Shows the lines that match instead of the error lines |
+| `--context <N>` | Lines to show before each, 8 by default |
+| `--max <N>` | Errors to show per job, 5 by default |
+| `-o`, `--out <DIR>` | Where to save the full logs, the temp directory by default |
+| `--refresh` | Downloads logs again even when a saved copy exists |
+
+```
+gh arriba pr failures --grep 'undefined reference|LNK2019'
+```
+
+### pr retry
+
+```
+gh arriba pr retry [PR] [OPTIONS]
+```
+
+| Option | Does |
+|--------|------|
+| `--mine` | Retries every open PR of yours in the repo |
+| `--all` | Retries every open PR in the repo, whoever opened it |
+| `--job <PATTERN>` | Reruns only failed jobs whose name contains this. Can be repeated |
+| `--dry-run` | Prints the runs, and reruns none |
+
+| Example | Reruns |
+|---------|--------|
+| `pr retry 123 --job ubuntu` | One flaky job, and leaves the other failures alone |
+| `pr retry --mine` | Every failed check on your open PRs |
+| `pr retry owner/repo --all` | Every failed check on the repo's open PRs, after confirming |
+
+Runs on `main` or from a schedule belong to no PR, so they are left alone.
+
+### pr rebase
+
+```
+gh arriba pr rebase [PR] [OPTIONS]
+```
+
+| Option | Does |
+|--------|------|
+| `--check` | Lists the files that conflict, and rebases nothing |
+| `--remote` | Rebases on GitHub, where commits are not signed |
+| `--no-comment` | Posts no "Rebased." comment |
+
+Without `--remote` it rebases here, and signs the commits.
+
+### pr reviewers
+
+```
+gh arriba pr reviewers [PR] [OPTIONS]
+```
+
+| Option | Does |
+|--------|------|
+| `--limit <N>` | Contributors to suggest, 10 by default |
+| `--add <LOGIN>` | Requests a review from this user. Can be repeated |
+
+### pr labels
+
+```
+gh arriba pr labels [PR] [OPTIONS]
+```
+
+| Option | Does |
+|--------|------|
+| `--suggest` | Ranks labels by the words they share with the PR |
+| `--add <NAME>` | Adds the label closest to this name. Can be repeated |
+| `--remove <NAME>` | Removes the label closest to this name. Can be repeated |
+
+Without an option, it lists the repo's labels.
+
+### upload
+
+```
+gh arriba upload <FILE[#ALT]>... [OPTIONS]
+```
+
+| Option | Does |
+|--------|------|
+| `--gist <ID\|URL>` | Pushes the images into this gist of yours, replacing files of the same name |
+| `--check-public` | Fails when a signed-out visitor cannot open an image |
+
+Prints the markdown that shows each image:
 
 ```
 img=$(gh arriba upload './login.png#The login error')
 gh arriba pr reply 1234567890 "Fixed, it now renders like this. $img"
 ```
 
-Block until someone answers on an issue, then pick up where the last run stopped:
+- Takes PNG, JPEG, GIF, WebP, and SVG up to 10 MiB.
+- Needs write access to the repo, and cannot be undone. GitHub Enterprise Server has no upload.
+
+| Stored in | Who can see the image |
+|-----------|-----------------------|
+| A public repo | Everyone |
+| A private repo | Those who can read the repo |
+| A gist | Anyone with the gist's link. A new upload of the same name shows up within five minutes |
+
+### run logs
 
 ```
-gh arriba issue watch 42 --state me --not-match '^/skip'
-gh arriba issue watch 42 --state me --ack 1234567890 --not-match '^/skip'
+gh arriba run logs <RUN_OR_JOB> [OPTIONS]
 ```
 
-Wait for an issue to be queued for this machine and not yet taken:
-
-```
-gh arriba issue watch --label win2 --not-label running
-```
-
-Wait for a file addressed to this machine to land in a folder of another repository:
-
-```
-gh arriba repo watch -R owner/inbox --path queue/ --state win2 --match '(?m)^to: win2$'
-```
-
-Wait for the replies to a message that was sent there:
-
-```
-gh arriba repo watch -R owner/inbox --path queue/ --re queue/2026-11-10/163104Z-mac-cfbe.md
-```
-
-Check which labels exist or fit the PR, then add one by a loose name:
-
-```
-gh arriba pr labels
-gh arriba pr labels 42 --suggest
-gh arriba pr labels 42 --add ui
-```
-
-Rerun every failed check across all your open PRs:
-
-```
-gh arriba pr retry --mine
-```
-
-Rerun only a flaky job, and leave a failure you expect alone:
-
-```
-gh arriba pr retry 123 --job ubuntu
-```
-
-`--job` keeps failed jobs whose names contain the text, ignoring case. When it leaves out another
-failed job of the same workflow run, each matching job is rerun on its own.
-
-Rerun every failed check on every open PR in a repo, whoever authored it, after confirming the runs
-it found:
-
-```
-gh arriba pr retry owner/repo --all --dry-run
-gh arriba pr retry owner/repo --all
-```
-
-Runs on `main` or from a schedule belong to no PR, so `pr retry` leaves them alone.
-
-Include the latest version of each [PR artifact](https://docs.github.com/en/pull-requests/reference/pull-request-artifacts)
-in the discussion, ordered by update time.
-
-```
-gh arriba pr dump 42 --artifacts
-```
-
-Both text and JSON label reports by commit (`head`, `other`, or `unassociated`). Markdown appears
-inline. HTML reports link to GitHub, and Markdown that matches a review links to that review.
-These reports live on the PR's Artifacts tab. For workflow files, use `run artifacts --pr 42`.
-
-Wait for CI after pushing, printing each check as it finishes and failing if any check fails:
-
-```
-git push && gh arriba pr checks --sha HEAD --wait --fail-fast
-```
-
-`--sha` waits for GitHub to see the push first, so the checks reported are the new commit's. The
-command exits 1 when a check failed and 3 when `--timeout` passed with checks still pending.
-
-Add `--notify` for a desktop notification per PR when the checks finish, fail with `--fail-fast`, or
-time out.
-
-Then wait for the PR to be merged or closed, or for someone else's review, printing what happened:
-
-```
-gh arriba pr wait
-gh arriba pr wait 42 --for merged
-```
-
-Download only the failed job logs from a run and search them:
+| Option | Does |
+|--------|------|
+| `--failed` | Only jobs that failed |
+| `--job <PATTERN>` | Only jobs whose name contains this. Can be repeated |
+| `--errors` | Prints each job's error lines too |
+| `--grep <REGEX>` | Prints the lines that match instead |
+| `--context <N>`, `--max <N>` | Lines before each, 8 by default, and how many per job, 5 by default |
+| `-o`, `--out <DIR>` | Where to save the logs, the temp directory by default |
+| `--refresh` | Downloads logs again even when a saved copy exists |
 
 ```
 gh arriba run logs https://github.com/owner/repo/actions/runs/123456 --failed -o logs
-grep -rn "error:" logs
 ```
 
-Or search them in place with `--grep`, which matches the lines without their timestamps and escape
-codes and labels each match with its line in the saved log. `pr failures` takes it too:
+### run watch
 
 ```
-gh arriba pr failures --grep 'undefined reference|LNK2019'
+gh arriba run watch [RUN]... [OPTIONS]
 ```
 
-Logs of finished jobs are saved once, and later `run logs` and `pr failures` calls read the saved copy
-instead of downloading it again. Pass `--refresh` to download them anyway.
+| Option | Does |
+|--------|------|
+| `--sha <SHA>` | Follows every run for this commit |
+| `--branch <BRANCH>` | Follows the runs of this branch's newest commit that has any |
+| `-w`, `--workflow <NAME>` | Only runs of this workflow |
+| `--job <PATTERN>` | Waits only for jobs whose name contains this |
+| `--timeout <MINS>` | Gives up after this long and exits 3, 60 by default |
+| `--interval <SECS>` | Seconds between polls, 20 by default |
+| `--notify` | Shows a desktop notification when the runs finish |
 
-Follow a run and print each job as it finishes, exiting 1 if any fails and 3 if `--timeout` passes
-first:
-
-```
-gh arriba run watch https://github.com/owner/repo/actions/runs/123456
-```
-
-Or push and follow every run the push started, waiting for them to appear:
-
-```
-git push && gh arriba run watch
-```
-
-Add `--job "Export Check"` to return as soon as the matching jobs finish, ignoring the rest.
-
-Add `--notify` to get a desktop notification when the runs finish, so you can switch away while
-they go. It uses `terminal-notifier` or `osascript` on macOS, `notify-send` on Linux, and a toast on
-Windows:
+Prints each job as it finishes, and exits 1 when one fails. Without a run, it follows every run for
+your latest commit:
 
 ```
 git push && gh arriba run watch --notify
 ```
 
-Dispatch a workflow on a branch and follow the run it starts:
+### run dispatch
+
+```
+gh arriba run dispatch <WORKFLOW> [OPTIONS]
+```
+
+| Option | Does |
+|--------|------|
+| `--ref <BRANCH>` | The branch or tag to run on, the default branch otherwise |
+| `-f`, `--field <KEY=VALUE>` | Sets a workflow input. Can be repeated |
+| `--watch` | Follows the run until it finishes |
+
+With `--watch` it takes the `--job`, `--timeout`, `--interval`, and `--notify` of
+[`run watch`](#run-watch) too.
 
 ```
 gh arriba run dispatch release.yaml --ref feature/self-update -f version=99.0.16 --watch
 ```
 
-List the artifacts a PR's head commit produced, with their size and when they expire:
+### run artifacts
 
 ```
-gh arriba run artifacts --pr 42
+gh arriba run artifacts [RUN]... [OPTIONS]
 ```
 
-Or those of the latest green build of the default branch, skipping runs that uploaded none:
+| Option | Chooses |
+|--------|---------|
+| `--pr <PR>` | Runs for this PR's head commit |
+| `--sha <SHA>` | Runs for this commit |
+| `--branch <BRANCH>` | Runs for this branch's newest commit that has any |
+| `--success` | The newest green run with artifacts, on the default branch or `--branch` |
+| `-w`, `--workflow <NAME>` | Only runs of this workflow |
+| `-n`, `--name <NAME>` | Only artifacts with this name. Can be repeated |
+| `-p`, `--pattern <GLOB>` | Only artifacts whose name matches. Can be repeated |
+
+| Option | Does |
+|--------|------|
+| `--download` | Downloads and extracts them, into `-D` or `--dir <DIR>` or the current folder |
+| `--prune` | Deletes old artifacts across the repo, or of the runs chosen |
+| `--older-than <AGE>` | With `--prune`, only those older than this, `7d` by default |
+| `--keep-latest <N>` | With `--prune`, keeps this many of each name, 1 by default |
+| `--dry-run` | With `--prune`, prints what would go, and deletes nothing |
+
+| Example | Does |
+|---------|------|
+| `run artifacts --pr 42` | Lists what a PR built, with sizes and when they expire |
+| `run artifacts --success -w build --download -p 'linux-*' -D dist` | Fetches the latest green build |
+| `run artifacts --prune --older-than 7d --dry-run` | Shows what pruning would free |
+
+### run caches
 
 ```
-gh arriba run artifacts --success -w build
+gh arriba run caches [OPTIONS]
 ```
 
-Add `--download` to extract them, picking artifacts with `-n NAME` or `-p 'GLOB'`:
+| Option | Does |
+|--------|------|
+| `--ref <REF>` | Only caches of this branch, PR, or full ref |
+| `-k`, `--key <PREFIX>` | Only caches whose key starts with this |
+| `--prune` | Deletes the caches chosen |
+| `--unused-for <AGE>` | With `--prune`, only those not used for this long, as in `12h` or `7d` |
+| `--older-than <AGE>` | With `--prune`, only those created longer ago than this |
+| `--closed` | With `--prune`, only those of merged and closed PRs |
+| `--dry-run` | With `--prune`, prints what would go, and deletes nothing |
+
+| Example | Does |
+|---------|------|
+| `run caches` | Shows use against the repo's 10 GB limit, by ref and key |
+| `run caches --prune --unused-for 7d --dry-run` | Shows what nobody used for a week |
+| `run caches --prune --closed` | Deletes what finished PRs left behind |
+
+### run stats
 
 ```
-gh arriba run artifacts --success -w build --download -p 'linux-*' -D dist
+gh arriba run stats [OPTIONS]
 ```
 
-See what pruning would free across the repo, keeping the newest of each artifact name and anything
-from the last week, then run it again without `--dry-run` to delete:
+| Option | Does |
+|--------|------|
+| `-w`, `--workflow <NAME>` | Only runs of this workflow |
+| `--branch <BRANCH>` | The branch to measure, the default branch otherwise |
+| `--limit <N>` | Finished runs to measure, 50 by default |
+
+Shows each job's pass rate, flaky reruns, and median and p90 run time.
+
+### release
 
 ```
-gh arriba run artifacts --prune --older-than 7d --keep-latest 1 --dry-run
+gh arriba release [OPTIONS]
 ```
 
-See what fills the repo's Actions cache, by branch or PR and by key with its hash dropped:
+| Option | Does |
+|--------|------|
+| `--bump <PART>` | Raises the `patch`, `minor`, or `major` version. `patch` by default |
+| `--version <X.Y.Z>` | Uses this version instead |
+| `-w`, `--workflow <NAME>` | The workflow to run, the one named release by default |
+| `--ref <BRANCH>` | The branch to run on, the default branch otherwise |
+| `-f`, `--field <KEY=VALUE>` | Sets a workflow input. Can be repeated |
+| `--watch` | Follows the run. Exits 1 when it fails, and 3 when it still runs after an hour |
+| `--dry-run` | Prints the plan, and starts nothing |
 
 ```
-gh arriba run caches
-gh arriba run caches --ref main -k Linux-cargo
+gh arriba release --bump minor --dry-run
+gh arriba release --bump minor --watch
 ```
 
-Delete caches nobody has used for a week, previewing first:
+### runners
 
 ```
-gh arriba run caches --prune --unused-for 7d --dry-run
+gh arriba runners [OPTIONS]
 ```
 
-Or those left behind by closed and merged PRs, which GitHub keeps until it needs the space:
+| Option | Does |
+|--------|------|
+| `--org <ORG>` | Lists an organization's runners instead |
+| `--queued` | Lists the jobs that wait for a runner too |
+| `--from-jobs` | Works out the runners from recent jobs, which needs no admin access |
+| `--runs <N>` | With `--from-jobs`, the runs to read per repo, 30 by default |
+| `--repos <N>` | With `--from-jobs`, the organization's repos to read, 10 by default |
+
+Listing runners needs admin access, and `--from-jobs` is used without it. For an organization, run
+`gh auth refresh -s admin:org` first.
+
+### issue watch
 
 ```
-gh arriba run caches --prune --closed
+gh arriba issue watch <NUMBER | --label <LABEL>> [OPTIONS]
 ```
 
-Find the jobs that fail or need a re-run on the default branch, over its last 100 runs:
+| Option | Does |
+|--------|------|
+| `--label <LABEL>` | Waits for open issues with this label instead. Repeat it to require several |
+| `--not-label <LABEL>` | Skips issues that also have this one |
+| `--match <REGEX>` | Only comments that match |
+| `--not-match <REGEX>` | Skips comments that match |
+| `--state <KEY>` | [Picks up where it stopped](#picking-up-where-it-stopped) under this name |
+| `--ack <ID>` | Marks comments up to this one as handled |
+| `--timeout <MINS>` | Gives up after this long and exits 3, 110 by default |
+| `--interval <SECS>` | Seconds between polls, 15 by default |
+| `--offline <MINS>` | Exits 4 once GitHub is out of reach for this long, 15 by default |
+
+| Example | Waits for |
+|---------|-----------|
+| `issue watch 42 --not-match '^/skip'` | A comment on issue or PR 42 |
+| `issue watch --label win2 --not-label running` | An issue queued for this machine and not yet taken |
+
+An issue that has not changed costs nothing against the rate limit.
+
+#### Picking up where it stopped
+
+With `--state`, a watch remembers which comments were handled, so none is lost when it stops:
 
 ```
-gh arriba run stats --limit 100
+gh arriba issue watch 42 --state me
+gh arriba issue watch 42 --state me --ack 1234567890
 ```
 
-Cut a minor release through the repo's Release workflow:
+- Printing a comment does not mark it as handled. Start again with the `--ack` it printed once you
+  have handled it.
+- The first run under a name looks back 24 hours.
+- Without `--state`, a watch reports only what arrives while it waits.
+
+### repo watch
 
 ```
-gh arriba release --bump minor
+gh arriba repo watch [OPTIONS]
 ```
 
-Merge every ready Dependabot PR, with lock-step groups merged together:
+| Option | Does |
+|--------|------|
+| `-b`, `--branch <BRANCH>` | The branch to watch, the default branch otherwise |
+| `--path <PATH>` | Only files under this path |
+| `--match <REGEX>` | Only files whose contents match |
+| `--not-match <REGEX>` | Skips files whose contents match |
+| `--re <PATH>` | Only files with a `re:` line that names this path, as replies to it. Can be repeated |
+| `--state <KEY>`, `--ack <SHA>` | [Picks up where it stopped](#picking-up-where-it-stopped), by commit |
+| `--timeout`, `--interval`, `--offline` | As for [`issue watch`](#issue-watch) |
+
+Wait for a file addressed to this machine, or for the replies to one:
 
 ```
-gh arriba dependabot merge --all-ready
+gh arriba repo watch -R owner/inbox --path queue/ --state win2 --match '(?m)^to: win2$'
+gh arriba repo watch -R owner/inbox --path queue/ --re queue/2026-11-10/163104Z-mac-cfbe.md
 ```
 
-Get desktop notifications for review requests and mentions while you work, polling as often as
-GitHub allows. Pass `-R owner/repo` to watch one repo, and `--all` to also hear about what is already
-unread:
+It prints the files that commits add or change. GitHub lists at most 300 of them between two commits.
+
+### dependabot
+
+| Command | Does |
+|---------|------|
+| `dependabot list` | Groups open PRs into ready, needs rebase, and blocked |
+| `dependabot merge [PR]...` | Approves and merges PRs. Asks about each ready one without `PR` |
+| `dependabot rebase [PR]...` | Asks Dependabot to rebase PRs, or every one with `--all` |
+| `dependabot alerts` | Lists open security alerts with the PR that fixes each |
+| `dependabot dismiss <ALERT>... --reason <REASON>` | Dismisses alerts, with a `--comment` if you like |
+
+| Option of `list` and `alerts` | Does |
+|-------------------------------|------|
+| `--org <ORG>` | Covers every repo in an organization |
+| `--security` | With `list`, only PRs that fix a security alert |
+
+| Option of `merge` | Does |
+|-------------------|------|
+| `--all-ready` | Merges every ready PR without asking |
+| `--auto` | Turns on auto-merge, and asks for a rebase where a PR conflicts |
+| `--method <METHOD>` | `rebase`, `merge`, or `squash`. `rebase` by default |
+| `--comment <TEXT>` | Posts this before approving |
+
+- PRs that must go in together are merged as a group.
+- A reason is `fix_started`, `inaccurate`, `no_bandwidth`, `not_used`, or `tolerable_risk`.
+
+### worktree
+
+| Command | Does |
+|---------|------|
+| `worktree list` | Lists worktrees with their PR, its checks, and work not committed or pushed |
+| `worktree add <PR> [DIR]` | Checks a PR of yours out into a new worktree, or prints the one it has |
+| `worktree prune` | Removes the worktrees and branches of your merged and closed PRs |
+
+| Option of `prune` | Does |
+|-------------------|------|
+| `--dry-run` | Prints what would go, and removes nothing |
+| `--force` | Removes worktrees with work not committed or pushed too. They are kept otherwise |
+
+### branch prune
 
 ```
-gh arriba notify watch --reason review_requested --reason mention
+gh arriba branch prune [OPTIONS]
 ```
 
-Clear merged and closed PRs out of your inbox, previewing first:
+| Option | Does |
+|--------|------|
+| `--dry-run` | Prints what would go, and deletes nothing |
+| `--force` | Deletes branches with commits not pushed too. They are kept otherwise |
+
+Deletes local branches of your merged and closed PRs. The default branch stays, and so do branches
+checked out in a worktree, which are for [`worktree prune`](#worktree).
+
+### inbox clean
 
 ```
-gh arriba inbox clean --dry-run
-gh arriba inbox clean
+gh arriba inbox clean [--dry-run]
 ```
 
-Or keep that watch running from every login:
+| Option | Does |
+|--------|------|
+| `--dry-run` | Lists the threads, and changes none |
+
+Marks a thread done when its PR or issue is merged or closed, or its repo is gone. You stay
+subscribed, and new activity brings it back. `-R owner/repo` cleans one repo's threads.
+
+### notify
 
 ```
-gh arriba notify watch --install --reason review_requested --reason mention
+gh arriba notify <MESSAGE> [OPTIONS]
 ```
 
-Hear when a long build or test run ends, even from another window:
+| Option | Does |
+|--------|------|
+| `--title <TITLE>` | The title, `gh arriba` by default |
+| `--subtitle <SUBTITLE>` | The line under it, the repo's folder by default |
+| `--group <GROUP>` | Replaces the last notification of this group, the repo's folder by default |
+| `--sound <SOUND>` | A sound to play, such as `Submarine` on macOS |
+| `--hook` | Reads the message from the JSON a Claude Code or Codex hook gets on stdin |
 
 ```
 make test; gh arriba notify "tests done"
 ```
+
+It uses `terminal-notifier` or `osascript` on macOS, `notify-send` on Linux, and a toast on Windows.
+
+#### Notifications on macOS
+
+- With [terminal-notifier](https://github.com/julienXX/terminal-notifier), a click returns to where it
+  ran: the Ghostty 1.3+ terminal, the Terminal tab, or the VS Code window. Other apps only come to the
+  front.
+- macOS asks once to allow a copy of it named gh arriba, kept in
+  `~/Library/Application Support/gh-arriba`. It is what gives notifications the GitHub mark.
+- To keep notifications up until dismissed, set gh arriba to Persistent in System Settings >
+  Notifications. Older versions call it Alerts.
+
+### notify watch
+
+Shows a desktop notification for each new thread in your GitHub inbox, until stopped.
+
+```
+gh arriba notify watch [OPTIONS]
+```
+
+| Option | Does |
+|--------|------|
+| `--reason <REASON>` | Only threads sent for this, such as `review_requested` or `mention`. Can be repeated |
+| `--participating` | Only threads you take part in or are mentioned in |
+| `--all` | Also shows what is already unread |
+| `--interval <SECS>` | Seconds between polls, 60 by default and never less than GitHub asks for |
+| `--install` | Starts this watch now and at every login, on macOS and Linux |
+| `--uninstall` | Stops the watch that starts at login |
+
+```
+gh arriba notify watch --reason review_requested --reason mention
+gh arriba notify watch --reason review_requested --reason mention --install
+```
+
+- `-R owner/repo` watches one repo.
+- `--install` sets up a LaunchAgent on macOS, which logs to
+  `~/Library/Logs/gh-arriba-notify-watch.log`, or a systemd user service on Linux, which logs to the
+  journal. It restarts a minute after it exits.
+- Run `--install` again to change the options.
+
+#### Claude Code notifications
+
+`notify watch --install` offers to add a hook to `~/.claude/settings.json` that tells you when Claude
+Code needs you, and `--uninstall` offers to remove it.
+
+#### Codex notifications
+
+They offer the same for Codex in `~/.codex/hooks.json`, for when it needs your approval or finishes a
+turn. Then:
+
+- Open `/hooks` in Codex and trust them, since it runs no hook before that.
+- Use Codex 0.148.0 or later. Earlier ones skip these hooks.
+
+## Options for every command
+
+| Option | Does |
+|--------|------|
+| `-R`, `--repo <OWNER/REPO>` | The repository, the current one by default |
+| `--json` | Prints JSON |
+| `-y`, `--yes` | Skips confirmation prompts |
+
+## Exit status
+
+| Status | Meaning |
+|--------|---------|
+| 0 | Done |
+| 1 | It failed, as when a check or a job failed |
+| 2 | Bad arguments |
+| 3 | A wait reached its `--timeout` first |
+| 4 | GitHub stayed out of reach, from `issue watch`, `repo watch`, and `pr wait` |
+| 5 | The PR was merged or closed while [`pr checks`](#pr-checks) waited on its checks |
 
 ## Authentication
 
