@@ -107,7 +107,7 @@ gh arriba pr retry --mine                       # every open PR you authored
 `gh` has no command to list, reply to, or resolve review threads.
 
 ```bash
-gh arriba pr threads 123 --json                 # unresolved, current threads with their IDs
+gh arriba pr threads 123 --json                 # unresolved threads with their IDs
 gh arriba pr threads --bots --review-bodies     # CodeRabbit findings in review bodies too
 gh arriba pr threads --humans --since-last-review
 gh arriba pr reply 2468013579 "Fixed in abc123." --resolve
@@ -119,7 +119,8 @@ gh arriba pr dump 123 --artifacts               # include Markdown reports and l
 
 Check each artifact's commit before relying on it. Only `head` matches the current PR head.
 
-`pr threads` also takes `--author LOGIN`, `--resolved`, and `--outdated`. `pr comment show` and
+`pr threads` also takes `--author LOGIN` and `--resolved`. It marks a thread `(outdated)`, or
+`"outdated": true` in JSON, when the commented lines have changed since. `pr comment show` and
 `pr comment edit` take a comment's URL or ID, and edit replaces the body of one you posted.
 
 ## Pending Reviews

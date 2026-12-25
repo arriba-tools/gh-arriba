@@ -94,7 +94,6 @@ gh arriba pr threads [PR] [OPTIONS]
 | `--author <LOGIN>` | Only this reviewer's, or yours with `@me` |
 | `--since-last-review` | Only threads opened or updated since your last review |
 | `--resolved` | Resolved threads too |
-| `--outdated` | Outdated threads too |
 | `--review-bodies` | CodeRabbit's findings that are in a review's text too |
 
 ### pr reply

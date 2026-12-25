@@ -37,7 +37,6 @@ pub fn run_threads(ctx: &Ctx, args: ThreadsArgs) -> Result<()> {
         humans: args.humans,
         author,
         resolved: args.resolved,
-        outdated: args.outdated,
         since,
     };
 
@@ -88,13 +87,12 @@ struct Filter {
     humans: bool,
     author: Option<String>,
     resolved: bool,
-    outdated: bool,
     since: Option<DateTime<Utc>>,
 }
 
 impl Filter {
     fn keep(&self, t: &Thread) -> bool {
-        if (t.resolved && !self.resolved) || (t.outdated && !self.outdated) {
+        if t.resolved && !self.resolved {
             return false;
         }
         let Some(starter) = t.starter() else {
@@ -771,7 +769,6 @@ mod tests {
             author: Some("@me".into()),
             since_last_review: true,
             review_bodies: true,
-            outdated: true,
             ..threads_args("o/r#7")
         };
         run_threads(&c, args).unwrap();
@@ -779,7 +776,6 @@ mod tests {
             since_last_review: true,
             review_bodies: true,
             resolved: true,
-            outdated: true,
             ..threads_args("o/r#7")
         };
         run_threads(&c, args).unwrap();
@@ -1180,20 +1176,19 @@ Outside diff range comments:
             humans: false,
             author: None,
             resolved: false,
-            outdated: false,
             since: None,
         }
     }
 
     #[test]
-    fn filter_defaults_to_open_current_threads() {
+    fn filter_defaults_to_unresolved_threads() {
         let c = || vec![comment("alice", false, "2026-01-01T00:00:00Z")];
         assert!(filter().keep(&thread(false, false, c())));
         assert!(!filter().keep(&thread(true, false, c())));
-        assert!(!filter().keep(&thread(false, true, c())));
+        assert!(filter().keep(&thread(false, true, c())));
+        assert!(!filter().keep(&thread(true, true, c())));
         let wide = Filter {
             resolved: true,
-            outdated: true,
             ..filter()
         };
         assert!(wide.keep(&thread(true, true, c())));
