@@ -151,8 +151,9 @@ pub struct ThreadsArgs {
     #[arg(long)]
     pub resolved: bool,
 
-    /// Include outdated threads
-    #[arg(long)]
+    /// Does nothing, outdated threads are always listed
+    #[arg(long, hide = true)]
+    #[expect(dead_code)]
     pub outdated: bool,
 
     /// Only threads opened or updated since your last review
