@@ -10,6 +10,7 @@ use crate::context::{Ctx, git, git_in};
 use crate::{output, prompt};
 
 pub mod branch;
+mod remote;
 
 pub fn run(ctx: &Ctx, cmd: WorktreeCommand) -> Result<()> {
     match cmd {
@@ -785,6 +786,7 @@ prunable gitdir file points to non-existent location
             author: author.into(),
             head_oid: "2222222222222222222222222222222222222222".into(),
             head_repo: Some("o/r".into()),
+            base_ref: "main".into(),
             checks: Some("SUCCESS".into()),
         }
     }
@@ -886,6 +888,18 @@ prunable gitdir file points to non-existent location
             std::fs::write(self.root().join(file), text).unwrap();
             self.git(&["add", file]);
             self.git(&["commit", "--quiet", "-m", file]);
+        }
+
+        /// Give the remote the URL of o/r on GitHub, with a stand-in for ssh that serves it here.
+        pub fn serve_as_github(&self) {
+            std::fs::create_dir(self.0.join("o")).unwrap();
+            std::fs::rename(self.0.join("remote.git"), self.0.join("o/r.git")).unwrap();
+            let script = "cd \"$(dirname \"$0\")\" && eval \"git ${2#git-}\"\n";
+            std::fs::write(self.0.join("ssh.sh"), script).unwrap();
+            let path = self.0.join("ssh.sh").to_string_lossy().replace('\\', "/");
+            self.git(&["config", "core.sshCommand", &format!("sh '{path}'")]);
+            self.git(&["config", "ssh.variant", "simple"]);
+            self.git(&["remote", "set-url", "origin", "git@github.com:o/r.git"]);
         }
 
         /// A worktree beside the repository on a new branch pushed to the remote.

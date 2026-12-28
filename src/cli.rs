@@ -1026,7 +1026,11 @@ pub struct BranchPruneArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Delete branches with unpushed commits too
+    /// Delete the branches on GitHub too, including ones with no local copy
+    #[arg(long)]
+    pub remote: bool,
+
+    /// Delete branches with unpushed commits, and remote ones changed since their PR, too
     #[arg(long)]
     pub force: bool,
 }
