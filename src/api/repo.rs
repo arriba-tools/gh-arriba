@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt;
 
 use super::Client;
@@ -84,6 +85,19 @@ pub fn default_branch(client: &Client, repo: &Repo) -> Result<String> {
     let r: Repository =
         serde_json::from_value(client.get(&repo.api())?).context("Failed to parse repository")?;
     r.default_branch.context("Repository has no default branch")
+}
+
+/// The branches that branch protection or a ruleset covers.
+pub fn protected_branches(client: &Client, repo: &Repo) -> Result<BTreeSet<String>> {
+    let path = format!("{}/branches?protected=true", repo.api());
+    client
+        .get_all(&path)?
+        .iter()
+        .map(|b| {
+            let name = b["name"].as_str().context("Branch without a name")?;
+            Ok(name.to_string())
+        })
+        .collect()
 }
 
 /// Parse a PR URL or OWNER/REPO#N. Returns None for anything else.

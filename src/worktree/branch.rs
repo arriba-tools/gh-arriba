@@ -1,10 +1,12 @@
-//! Delete the local branches of your finished PRs that no worktree has checked out.
+//! Delete the branches of your finished PRs, local ones that no worktree has checked out and, with
+//! `--remote`, the ones on GitHub.
 
 use anyhow::{Result, bail};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use super::remote::{self, RemoteReport};
 use super::{Local, finished, origins, parse_list, parse_track, pick_pr, repo_root, unsaved};
 use crate::api::default_branch;
 use crate::api::pulls::{self, BranchPr};
@@ -31,15 +33,15 @@ struct Branch {
 
 /// A branch prune would delete, or the reason it keeps one it would otherwise delete.
 #[derive(Debug, PartialEq, Serialize)]
-struct Candidate {
-    branch: String,
+pub(super) struct Candidate {
+    pub branch: String,
     /// The commit the branch pointed at when checked.
-    head: String,
+    pub head: String,
     /// Why the branch is done with, as in `PR #42 merged`.
-    reason: String,
+    pub reason: String,
     /// Why it stays anyway, such as unpushed commits.
     #[serde(skip_serializing_if = "Option::is_none")]
-    kept: Option<String>,
+    pub kept: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -53,6 +55,8 @@ struct PruneReport {
     /// Branches whose deletion failed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     failed: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote: Option<RemoteReport>,
 }
 
 /// Parse `for-each-ref` lines of a branch, its commit, and its upstream tracking, split by tabs.
@@ -160,11 +164,16 @@ fn plan(
         .collect()
 }
 
-/// `1 local branch` or `3 local branches`.
-fn branches_text(n: usize) -> String {
-    match n {
-        1 => "1 local branch".to_string(),
-        _ => format!("{n} local branches"),
+/// `1 local branch`, `3 remote branches`, or both joined by `and`.
+fn branches_text(local: usize, remote: usize) -> String {
+    let text = |n: usize, kind: &str| match n {
+        1 => format!("1 {kind} branch"),
+        _ => format!("{n} {kind} branches"),
+    };
+    match (local, remote) {
+        (_, 0) => text(local, "local"),
+        (0, _) => text(remote, "remote"),
+        _ => format!("{} and {}", text(local, "local"), text(remote, "remote")),
     }
 }
 
@@ -188,12 +197,18 @@ fn prune_at(ctx: &Ctx, root: &Path, args: &BranchPruneArgs) -> Result<()> {
         .filter(|b| b.in_worktree && b.pr.as_ref().is_some_and(|p| finished(p, viewer).is_some()))
         .map(|b| b.name.clone())
         .collect();
+    // Decided before any deletion, since a remote branch is what makes some local ones safe to drop.
+    let remote = match args.remote {
+        true => Some(remote::check(ctx, root, &default, args.force)?),
+        false => None,
+    };
     let mut report = PruneReport {
         removed,
         kept,
         in_worktrees,
         dry_run: args.dry_run,
         failed: Vec::new(),
+        remote,
     };
 
     let say = |line: &str| {
@@ -203,16 +218,22 @@ fn prune_at(ctx: &Ctx, root: &Path, args: &BranchPruneArgs) -> Result<()> {
             println!("{line}");
         }
     };
-    for c in &report.kept {
-        say(&format!(
-            "keep    {} ({}, {})",
-            c.branch,
-            c.reason,
-            c.kept.as_deref().unwrap_or_default()
-        ));
-    }
-    for c in &report.removed {
-        say(&format!("remove  {} ({})", c.branch, c.reason));
+    let list = |prefix: &str, kept: &[Candidate], removed: &[Candidate]| {
+        for c in kept {
+            say(&format!(
+                "keep    {prefix}{} ({}, {})",
+                c.branch,
+                c.reason,
+                c.kept.as_deref().unwrap_or_default()
+            ));
+        }
+        for c in removed {
+            say(&format!("remove  {prefix}{} ({})", c.branch, c.reason));
+        }
+    };
+    list("", &report.kept, &report.removed);
+    if let Some(r) = &report.remote {
+        list(&format!("{}/", r.name), &r.kept, &r.removed);
     }
     if !report.in_worktrees.is_empty() {
         say(&format!(
@@ -220,15 +241,17 @@ fn prune_at(ctx: &Ctx, root: &Path, args: &BranchPruneArgs) -> Result<()> {
             report.in_worktrees.join(", ")
         ));
     }
-    if report.removed.is_empty() {
+    let local_count = report.removed.len();
+    let remote_count = report.remote.as_ref().map_or(0, |r| r.removed.len());
+    if local_count + remote_count == 0 {
         say("Nothing to prune");
         return finish(ctx, &report);
     }
     if args.dry_run {
         return finish(ctx, &report);
     }
-    let count = report.removed.len();
-    if !prompt::confirm(&format!("Delete {}?", branches_text(count)), ctx.yes)? {
+    let question = format!("Delete {}?", branches_text(local_count, remote_count));
+    if !prompt::confirm(&question, ctx.yes)? {
         say("Cancelled");
         return Ok(());
     }
@@ -238,13 +261,23 @@ fn prune_at(ctx: &Ctx, root: &Path, args: &BranchPruneArgs) -> Result<()> {
             report.failed.push(c.branch.clone());
         }
     }
+    let mut failed = report.failed.clone();
+    let mut remote_failed = 0;
+    if let Some(r) = &mut report.remote {
+        r.delete(root);
+        remote_failed = r.failed.len();
+        failed.extend(r.failed.iter().map(|b| format!("{}/{b}", r.name)));
+    }
     say(&format!(
         "Deleted {}",
-        branches_text(count - report.failed.len())
+        branches_text(
+            local_count - report.failed.len(),
+            remote_count - remote_failed
+        )
     ));
     finish(ctx, &report)?;
-    if !report.failed.is_empty() {
-        bail!("{} could not be deleted", report.failed.join(", "));
+    if !failed.is_empty() {
+        bail!("{} could not be deleted", failed.join(", "));
     }
     Ok(())
 }
@@ -270,7 +303,7 @@ fn finish(ctx: &Ctx, report: &PruneReport) -> Result<()> {
 mod tests {
     use super::*;
     use crate::worktree::tests::{Scratch, ctx, mock_lookup, pr};
-    use mockito::Server;
+    use mockito::{Matcher, Server};
     use serde_json::json;
 
     #[test]
@@ -366,6 +399,7 @@ mod tests {
             .create();
         let args = |dry_run| BranchPruneArgs {
             dry_run,
+            remote: false,
             force: false,
         };
         let listed = |b: &str| !s.git(&["branch", "--list", b]).is_empty();
@@ -375,6 +409,81 @@ mod tests {
         prune_at(&ctx(&server, false), &s.root(), &args(false)).unwrap();
         assert!(!listed("fix/old"));
         assert!(listed("main"));
+    }
+
+    #[test]
+    fn prune_with_remote_deletes_branches_on_both_sides() {
+        let s = Scratch::new("branch-prune-remote");
+        s.serve_as_github();
+        s.git(&["checkout", "--quiet", "-b", "fix/old"]);
+        s.commit("old.txt", "old\n");
+        let head = s.git(&["rev-parse", "HEAD"]);
+        s.git(&[
+            "push",
+            "--quiet",
+            "origin",
+            "HEAD:refs/heads/fix/remote-only",
+        ]);
+        s.git(&["checkout", "--quiet", "main"]);
+        let done = json!({
+            "number": 42, "state": "MERGED", "headRefOid": head,
+            "author": {"login": "me"}, "commits": {"nodes": []}
+        });
+        let mut server = Server::new();
+        mock_lookup(&mut server, json!([done]));
+        server
+            .mock("GET", "/repos/o/r")
+            .with_body(r#"{"default_branch": "main"}"#)
+            .create();
+        server
+            .mock("GET", "/repos/o/r/branches?protected=true&per_page=100")
+            .with_body(r#"[{"name": "main"}]"#)
+            .create();
+        let page = |field: &str, nodes: serde_json::Value| {
+            json!({"data": {"repository": {field: {
+                "pageInfo": {"hasNextPage": false}, "nodes": nodes
+            }}}})
+            .to_string()
+        };
+        server
+            .mock("POST", "/graphql")
+            .match_body(Matcher::Regex("states: OPEN, first: 100".into()))
+            .with_body(page("pullRequests", json!([])))
+            .create();
+        server
+            .mock("POST", "/graphql")
+            .match_body(Matcher::Regex("refPrefix".into()))
+            .with_body(page(
+                "refs",
+                json!([{
+                    "name": "fix/remote-only", "target": {"oid": head},
+                    "open": {"nodes": []}, "associatedPullRequests": {"nodes": [done]}
+                }]),
+            ))
+            .create();
+        let args = |dry_run| BranchPruneArgs {
+            dry_run,
+            remote: true,
+            force: false,
+        };
+        let listed = || {
+            let local = s.git(&["branch", "--list", "fix/old"]);
+            let remote = s.git(&["ls-remote", "--heads", "origin", "fix/remote-only"]);
+            (!local.is_empty(), !remote.is_empty())
+        };
+
+        prune_at(&ctx(&server, true), &s.root(), &args(true)).unwrap();
+        assert_eq!(listed(), (true, true));
+        prune_at(&ctx(&server, false), &s.root(), &args(false)).unwrap();
+        assert_eq!(listed(), (false, false));
+    }
+
+    #[test]
+    fn branches_text_names_only_the_sides_with_branches() {
+        assert_eq!(branches_text(1, 0), "1 local branch");
+        assert_eq!(branches_text(0, 2), "2 remote branches");
+        assert_eq!(branches_text(3, 1), "3 local branches and 1 remote branch");
+        assert_eq!(branches_text(0, 0), "0 local branches");
     }
 
     #[test]

@@ -22,6 +22,8 @@ pub struct BranchPr {
     pub head_oid: String,
     /// OWNER/REPO the head branch lives in, to tell a fork's PR from one on the same branch name.
     pub head_repo: Option<String>,
+    /// The branch the PR merges into.
+    pub base_ref: String,
     /// SUCCESS, FAILURE, ERROR, PENDING, or EXPECTED for the head's checks, if it has any.
     pub checks: Option<String>,
 }
@@ -40,6 +42,8 @@ struct HeadNode {
     #[serde(default, deserialize_with = "nullable")]
     head_ref_oid: String,
     head_repository: Option<NameWithOwner>,
+    #[serde(default, deserialize_with = "nullable")]
+    base_ref_name: String,
     #[serde(default, deserialize_with = "nullable")]
     commits: Nodes<CommitNode>,
 }
@@ -101,6 +105,7 @@ impl From<HeadNode> for BranchPr {
             author: n.author.map(|a| a.login).unwrap_or_else(|| "ghost".into()),
             head_oid: n.head_ref_oid,
             head_repo: n.head_repository.map(|r| r.name_with_owner),
+            base_ref: n.base_ref_name,
             checks,
         }
     }
@@ -108,7 +113,7 @@ impl From<HeadNode> for BranchPr {
 
 /// The fields of a PR that worktree commands show and decide on.
 const FIELDS: &str = "number title url state headRefOid author { login } \
-     headRepository { nameWithOwner } \
+     headRepository { nameWithOwner } baseRefName \
      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }";
 
 /// Branches looked up per query, each as one aliased field.
@@ -203,6 +208,72 @@ pub fn open_prs(client: &Client, repo: &Repo) -> Result<Vec<BranchPr>> {
     Ok(prs)
 }
 
+/// A branch on GitHub, with the PRs it is the head of.
+#[derive(Clone, Debug)]
+pub struct RemoteBranch {
+    pub name: String,
+    /// The commit it points at.
+    pub head: String,
+    /// Its latest PRs, newest first, including ones from a fork into the repo it was forked from.
+    pub prs: Vec<BranchPr>,
+    /// Whether any of its PRs is open, even one too old to be in `prs`.
+    pub open: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefNode {
+    name: String,
+    target: Target,
+    open: Nodes<BranchPr>,
+    associated_pull_requests: Nodes<BranchPr>,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    oid: String,
+}
+
+const REFS_QUERY: &str = "query($owner: String!, $repo: String!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    refs(refPrefix: \"refs/heads/\", first: 100, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        name
+        target { oid }
+        open: associatedPullRequests(states: OPEN, first: 1) { nodes { number } }
+        associatedPullRequests(first: 10, orderBy: {field: UPDATED_AT, direction: DESC}) {
+          nodes { number state headRefOid author { login } }
+        }
+      }
+    }
+  }
+}";
+
+/// Every branch of `repo` on GitHub, with its PRs.
+pub fn remote_branches(client: &Client, repo: &Repo) -> Result<Vec<RemoteBranch>> {
+    let mut branches = Vec::new();
+    let mut cursor = Value::Null;
+    loop {
+        let data = client.graphql(
+            REFS_QUERY,
+            json!({ "owner": repo.owner, "repo": repo.name, "cursor": cursor }),
+        )?;
+        let page: Connection<RefNode> = serde_json::from_value(data["repository"]["refs"].clone())
+            .with_context(|| format!("Failed to parse the branches of {repo}"))?;
+        branches.extend(page.nodes.into_iter().map(|n| RemoteBranch {
+            name: n.name,
+            head: n.target.oid,
+            prs: n.associated_pull_requests.nodes,
+            open: !n.open.nodes.is_empty(),
+        }));
+        match page.page_info.next_cursor() {
+            Some(c) => cursor = Value::String(c),
+            None => return Ok(branches),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +344,55 @@ mod tests {
         let got: Vec<(u64, &str)> = prs.iter().map(|p| (p.number, p.author.as_str())).collect();
         assert_eq!(got, vec![(3, "ghost"), (9, "someone")]);
         assert_eq!(prs[0].checks.as_deref(), Some("FAILURE"));
+    }
+
+    #[test]
+    fn remote_branches_pages_and_reads_their_prs() {
+        let mut server = Server::new();
+        let page = |next: Option<&str>, node: Value| {
+            json!({"data": {"repository": {"refs": {
+                "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next}, "nodes": [node]
+            }}}})
+            .to_string()
+        };
+        server
+            .mock("POST", "/graphql")
+            .match_body(Matcher::PartialJson(
+                json!({"variables": {"owner": "o", "repo": "r", "cursor": null}}),
+            ))
+            .with_body(page(
+                Some("c1"),
+                json!({
+                    "name": "fix/a", "target": {"oid": "abc"}, "open": {"nodes": [{"number": 8}]},
+                    "associatedPullRequests": {"nodes": [{
+                        "number": 7, "state": "MERGED", "headRefOid": "abc",
+                        "author": {"login": "me"}
+                    }]}
+                }),
+            ))
+            .create();
+        server
+            .mock("POST", "/graphql")
+            .match_body(Matcher::PartialJson(json!({"variables": {"cursor": "c1"}})))
+            .with_body(page(
+                None,
+                json!({
+                    "name": "fix/b", "target": {"oid": "def"}, "open": {"nodes": []},
+                    "associatedPullRequests": {"nodes": []}
+                }),
+            ))
+            .create();
+        let client = Client::for_tests(&server.url());
+        let found = remote_branches(&client, &Repo::parse("o/r").unwrap()).unwrap();
+        let names: Vec<(&str, &str, bool)> = found
+            .iter()
+            .map(|b| (b.name.as_str(), b.head.as_str(), b.open))
+            .collect();
+        assert_eq!(names, [("fix/a", "abc", true), ("fix/b", "def", false)]);
+        let pr = &found[0].prs[0];
+        assert_eq!((pr.number, pr.author.as_str()), (7, "me"));
+        assert_eq!(pr.head_oid, "abc");
+        assert!(found[1].prs.is_empty());
     }
 
     #[test]

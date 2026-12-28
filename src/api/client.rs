@@ -30,12 +30,17 @@ pub struct Client {
     viewer: OnceLock<String>,
 }
 
+/// The GitHub host commands talk to, from `GH_HOST` or else github.com.
+pub fn github_host() -> String {
+    std::env::var("GH_HOST")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "github.com".to_string())
+}
+
 impl Client {
     pub fn new() -> Result<Self> {
-        let host = std::env::var("GH_HOST")
-            .ok()
-            .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| "github.com".to_string());
+        let host = github_host();
         let token = get_github_token(&host)?;
         // GitHub Enterprise Server serves the API under the host itself.
         let (api, graphql, uploads) = if host == "github.com" {
