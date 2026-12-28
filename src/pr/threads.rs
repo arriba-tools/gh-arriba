@@ -11,9 +11,11 @@ use crate::api::pulls::{self, PrThreads, ResolvedThread, Thread, fetch_pr, fetch
 use crate::api::{Client, PrRef, Repo};
 use crate::cli::{ReplyArgs, ResolveArgs, ThreadsArgs};
 use crate::context::Ctx;
-use crate::output::{first_lines, indent, print_json};
+use crate::output::{first_lines, indent, plural, print_json};
 use crate::pr::comment::{self, Kind};
 use crate::prompt;
+
+mod layout;
 
 /// Body lines shown per comment in human output.
 const BODY_LINES: usize = 12;
@@ -223,11 +225,11 @@ pub struct Finding {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct BodyFinding {
-    /// nitpick, outside_diff, outside_diff_and_nitpick, or duplicate.
+    /// nitpick, outside_diff, outside_diff_and_nitpick, duplicate, additional, or architecture.
     pub kind: String,
-    pub path: String,
+    pub path: Option<String>,
     pub start_line: Option<u64>,
-    pub line: u64,
+    pub line: Option<u64>,
     pub title: String,
     pub body: String,
 }
@@ -251,7 +253,19 @@ fn fetch_findings(
         if since.is_some_and(|s| submitted_at <= s) {
             continue;
         }
-        for item in parse_review_body(&review.body) {
+        let layout = layout::parse(&review.body.replace("\r\n", "\n"));
+        if layout.unread > 0 {
+            eprintln!(
+                "warning: couldn't read {} in the body of review {}, see {}",
+                plural(layout.unread, "finding"),
+                review.id,
+                review.html_url
+            );
+        }
+        for item in parse_review_body(&review.body)
+            .into_iter()
+            .chain(layout.findings)
+        {
             findings.push(Finding {
                 review_id: review.id,
                 review_url: review.html_url.clone(),
@@ -285,9 +299,9 @@ static BOLD_TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\*\*(.+)\*\*
 
 /// Parse findings out of a CodeRabbit review body.
 ///
-/// Two layouts exist. The older nests findings under `<summary>PATH (N)</summary>` file blocks,
-/// each starting with `` `10-16`: **title** `` (sometimes after `Line range hint`) and separated by
-/// `---`. The newer sits in a
+/// Two Markdown layouts exist, and [`layout`] reads the HTML one. The older nests findings under
+/// `<summary>PATH (N)</summary>` file blocks, each starting with `` `10-16`: **title** ``
+/// (sometimes after `Line range hint`) and separated by `---`. The newer sits in a
 /// blockquote and gives each finding its own `<details>` block starting with
 /// `` `path/to/file.c:9-23` `` on a line of its own.
 pub fn parse_review_body(body: &str) -> Vec<BodyFinding> {
@@ -359,9 +373,9 @@ pub fn parse_review_body(body: &str) -> Vec<BodyFinding> {
             };
             current = Some(BodyFinding {
                 kind: kind.clone(),
-                path: path.clone(),
+                path: Some(path.clone()),
                 start_line,
-                line,
+                line: Some(line),
                 title,
                 body,
             });
@@ -372,9 +386,9 @@ pub fn parse_review_body(body: &str) -> Vec<BodyFinding> {
             let (start_line, line) = span(&caps[2], caps.get(3).map(|m| m.as_str()));
             current = Some(BodyFinding {
                 kind: kind.clone(),
-                path: caps[1].to_string(),
+                path: Some(caps[1].to_string()),
                 start_line,
-                line,
+                line: Some(line),
                 title: String::new(),
                 body: String::new(),
             });
@@ -408,7 +422,7 @@ fn section_kind(heading: &str) -> Option<String> {
     } else if h.contains("duplicate") {
         "duplicate"
     } else {
-        // Additional comments are approvals of existing code, not findings.
+        // Additional comments are approvals of existing code here, and findings in the HTML layout.
         return None;
     };
     Some(kind.to_string())
@@ -437,13 +451,11 @@ fn finish(current: &mut Option<BodyFinding>, findings: &mut Vec<BodyFinding>) {
 }
 
 fn print_finding(f: &Finding) {
-    let span = match f.item.start_line {
-        Some(s) => format!("{s}-{}", f.item.line),
-        None => f.item.line.to_string(),
-    };
     println!(
-        "review {}  {}:{span}  coderabbitai (bot)  {}",
-        f.review_id, f.item.path, f.item.kind
+        "review {}{}  coderabbitai (bot)  {}",
+        f.review_id,
+        location(&f.item),
+        f.item.kind
     );
     // The newer layout repeats the title in the body, the older keeps it on the anchor line.
     if !f.item.title.is_empty() && !f.item.body.contains(&f.item.title) {
@@ -453,6 +465,16 @@ fn print_finding(f: &Finding) {
         "{}",
         indent(&first_lines(&clean_body(&f.item.body), BODY_LINES), "  ")
     );
+}
+
+/// `  path:10-16`, or nothing for a finding about the whole change.
+fn location(f: &BodyFinding) -> String {
+    match (&f.path, f.start_line, f.line) {
+        (Some(path), Some(start), Some(line)) => format!("  {path}:{start}-{line}"),
+        (Some(path), None, Some(line)) => format!("  {path}:{line}"),
+        (Some(path), _, None) => format!("  {path}"),
+        (None, ..) => String::new(),
+    }
 }
 
 pub fn run_reply(ctx: &Ctx, args: ReplyArgs) -> Result<()> {
@@ -784,6 +806,38 @@ mod tests {
         reviews.expect(2).assert();
     }
 
+    #[test]
+    fn findings_come_from_every_layout() {
+        let mut server = Server::new();
+        let html = "<!-- actionable-findings-layout:v1 -->\r\n<ol>\r\n\
+            <li><div><strong>Clear it.</strong></div>\r\n\
+            <div><code>b.c</code>, lines <code>7–9</code> · <strong>Minor</strong></div>\r\n\
+            <div>Why.</div></li>\r\n<li>?</li>\r\n</ol>";
+        let markdown = "**Nitpick comments (1)**\n<summary>a.c (1)</summary>\n`4`: **Rename.**";
+        let review = |id: u64, body: &str| {
+            json!({"id": id, "user": {"login": "coderabbitai[bot]"}, "body": body, "html_url": "h",
+                   "state": "COMMENTED", "submitted_at": "2026-01-03T00:00:00Z"})
+        };
+        server
+            .mock("GET", "/repos/o/r/pulls/7/reviews")
+            .match_query(Matcher::Any)
+            .with_body(json!([review(1, markdown), review(2, html)]).to_string())
+            .create();
+        let findings = fetch_findings(&ctx(&server).client, &pr(), None).unwrap();
+        let shown: Vec<_> = findings
+            .iter()
+            .map(|f| (f.review_id, location(&f.item), f.item.title.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (1, "  a.c:4".to_string(), "Rename."),
+                (2, "  b.c:7-9".to_string(), "Clear it."),
+            ]
+        );
+        assert_eq!(findings[1].item.body, "**Minor**\n\nWhy.");
+    }
+
     fn pr() -> PrRef {
         PrRef {
             repo: Repo::parse("o/r").unwrap(),
@@ -1089,8 +1143,11 @@ Outside diff range comments:
         let f = parse_review_body(NITPICK_BODY);
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].kind, "nitpick");
-        assert_eq!(f[0].path, "packages/embeds/embed-core/src/embed.test.ts");
-        assert_eq!((f[0].start_line, f[0].line), (Some(823), 826));
+        assert_eq!(
+            f[0].path.as_deref(),
+            Some("packages/embeds/embed-core/src/embed.test.ts")
+        );
+        assert_eq!((f[0].start_line, f[0].line), (Some(823), Some(826)));
         assert_eq!(f[0].title, "Assert the guard's state and queue invariants.");
         assert!(f[0].body.starts_with("_🎯 Functional Correctness_"));
     }
@@ -1100,19 +1157,19 @@ Outside diff range comments:
         let f = parse_review_body(OLD_BODY);
         assert_eq!(f.len(), 3);
         assert_eq!(f[0].kind, "outside_diff_and_nitpick");
-        assert_eq!(f[0].path, "arch/s390/dfltcc_common.c");
-        assert_eq!((f[0].start_line, f[0].line), (Some(10), 16));
+        assert_eq!(f[0].path.as_deref(), Some("arch/s390/dfltcc_common.c"));
+        assert_eq!((f[0].start_line, f[0].line), (Some(10), Some(16)));
         assert_eq!(
             f[0].title,
             "Document thread-safety considerations for global variables."
         );
         assert!(f[0].body.contains("int env_dfltcc_disabled;"));
-        assert_eq!((f[1].start_line, f[1].line), (None, 45));
+        assert_eq!((f[1].start_line, f[1].line), (None, Some(45)));
         assert_eq!(f[1].title, "Define constant for maximum compression level.");
         // A tool summary with a count inside a finding is not a file block.
         assert!(f[1].body.contains("unknown macro"));
-        assert_eq!(f[1].path, "arch/s390/dfltcc_common.c");
-        assert_eq!(f[2].path, "CMakeLists.txt");
+        assert_eq!(f[1].path.as_deref(), Some("arch/s390/dfltcc_common.c"));
+        assert_eq!(f[2].path.as_deref(), Some("CMakeLists.txt"));
         assert!(!f[2].body.contains("auto-generated"));
     }
 
@@ -1121,8 +1178,8 @@ Outside diff range comments:
         let f = parse_review_body(NEW_BODY);
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].kind, "outside_diff");
-        assert_eq!(f[0].path, "arch/s390/dfltcc_common.c");
-        assert_eq!((f[0].start_line, f[0].line), (Some(9), 23));
+        assert_eq!(f[0].path.as_deref(), Some("arch/s390/dfltcc_common.c"));
+        assert_eq!((f[0].start_line, f[0].line), (Some(9), Some(23)));
         assert_eq!(f[0].title, "Initialize DFLTCC for native builds.");
         // A `---` inside a code fence does not end the finding.
         assert!(f[0].body.contains("PREFIX(dfltcc_init_env)()"));
