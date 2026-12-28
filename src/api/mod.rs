@@ -12,4 +12,4 @@ pub mod releases;
 mod repo;
 
 pub use client::{Client, encode_path, encode_segment, github_host, is_failed};
-pub use repo::{PrRef, Repo, default_branch, parse_pr_ref, protected_branches};
+pub use repo::{PrRef, Repo, branch_head, default_branch, parse_pr_ref, protected_branches};

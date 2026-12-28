@@ -250,6 +250,7 @@ the markdown, when a URL does not open without signing in.
 | `gh arriba worktree prune --dry-run` | Worktrees of your merged or closed PRs that prune would remove |
 | `gh arriba branch prune --dry-run` | Local branches of your merged or closed PRs that prune would delete |
 | `gh arriba branch prune --remote --dry-run` | The same, with the branches on GitHub |
+| `gh arriba branch prune --merged --dry-run` | The same, with branches that have no PR but whose commits are all in the default branch |
 | `gh arriba runners --queued` | Self-hosted runners, what they run, and the jobs waiting, `--org` for an organization |
 | `gh arriba inbox clean --dry-run` | Notifications whose PR or issue merged or closed, which clean would mark done |
 | `gh arriba notify "tests done"` | Show the user a desktop notification |

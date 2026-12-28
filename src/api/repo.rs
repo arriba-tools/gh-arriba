@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
 
-use super::Client;
+use super::{Client, encode_path};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct Repo {
@@ -85,6 +85,15 @@ pub fn default_branch(client: &Client, repo: &Repo) -> Result<String> {
     let r: Repository =
         serde_json::from_value(client.get(&repo.api())?).context("Failed to parse repository")?;
     r.default_branch.context("Repository has no default branch")
+}
+
+/// The commit a branch on GitHub points at.
+pub fn branch_head(client: &Client, repo: &Repo, branch: &str) -> Result<String> {
+    let path = format!("{}/branches/{}", repo.api(), encode_path(branch));
+    let sha = client.get(&path)?["commit"]["sha"]
+        .as_str()
+        .map(str::to_string);
+    sha.with_context(|| format!("{repo} did not report the commit of {branch}"))
 }
 
 /// The branches that branch protection or a ruleset covers.

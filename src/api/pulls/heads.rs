@@ -214,6 +214,8 @@ pub struct RemoteBranch {
     pub name: String,
     /// The commit it points at.
     pub head: String,
+    /// Login of that commit's author, when GitHub can tell.
+    pub author: Option<String>,
     /// Its latest PRs, newest first, including ones from a fork into the repo it was forked from.
     pub prs: Vec<BranchPr>,
     /// Whether any of its PRs is open, even one too old to be in `prs`.
@@ -232,6 +234,12 @@ struct RefNode {
 #[derive(Deserialize)]
 struct Target {
     oid: String,
+    author: Option<CommitAuthor>,
+}
+
+#[derive(Deserialize)]
+struct CommitAuthor {
+    user: Option<Login>,
 }
 
 const REFS_QUERY: &str = "query($owner: String!, $repo: String!, $cursor: String) {
@@ -240,7 +248,7 @@ const REFS_QUERY: &str = "query($owner: String!, $repo: String!, $cursor: String
       pageInfo { hasNextPage endCursor }
       nodes {
         name
-        target { oid }
+        target { oid ... on Commit { author { user { login } } } }
         open: associatedPullRequests(states: OPEN, first: 1) { nodes { number } }
         associatedPullRequests(first: 10, orderBy: {field: UPDATED_AT, direction: DESC}) {
           nodes { number state headRefOid author { login } }
@@ -264,6 +272,7 @@ pub fn remote_branches(client: &Client, repo: &Repo) -> Result<Vec<RemoteBranch>
         branches.extend(page.nodes.into_iter().map(|n| RemoteBranch {
             name: n.name,
             head: n.target.oid,
+            author: n.target.author.and_then(|a| a.user).map(|u| u.login),
             prs: n.associated_pull_requests.nodes,
             open: !n.open.nodes.is_empty(),
         }));
@@ -363,7 +372,8 @@ mod tests {
             .with_body(page(
                 Some("c1"),
                 json!({
-                    "name": "fix/a", "target": {"oid": "abc"}, "open": {"nodes": [{"number": 8}]},
+                    "name": "fix/a", "open": {"nodes": [{"number": 8}]},
+                    "target": {"oid": "abc", "author": {"user": {"login": "me"}}},
                     "associatedPullRequests": {"nodes": [{
                         "number": 7, "state": "MERGED", "headRefOid": "abc",
                         "author": {"login": "me"}
@@ -377,7 +387,8 @@ mod tests {
             .with_body(page(
                 None,
                 json!({
-                    "name": "fix/b", "target": {"oid": "def"}, "open": {"nodes": []},
+                    "name": "fix/b", "open": {"nodes": []},
+                    "target": {"oid": "def", "author": {"user": null}},
                     "associatedPullRequests": {"nodes": []}
                 }),
             ))
@@ -393,6 +404,8 @@ mod tests {
         assert_eq!((pr.number, pr.author.as_str()), (7, "me"));
         assert_eq!(pr.head_oid, "abc");
         assert!(found[1].prs.is_empty());
+        assert_eq!(found[0].author.as_deref(), Some("me"));
+        assert_eq!(found[1].author, None);
     }
 
     #[test]

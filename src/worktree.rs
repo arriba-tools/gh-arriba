@@ -10,6 +10,7 @@ use crate::context::{Ctx, git, git_in};
 use crate::{output, prompt};
 
 pub mod branch;
+mod landed;
 mod remote;
 
 pub fn run(ctx: &Ctx, cmd: WorktreeCommand) -> Result<()> {
