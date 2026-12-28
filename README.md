@@ -600,6 +600,7 @@ gh arriba branch prune [OPTIONS]
 |--------|------|
 | `--dry-run` | Prints what would go, and deletes nothing |
 | `--remote` | Deletes the branches on GitHub too, including ones with no local copy |
+| `--merged` | Deletes branches with no PR too, when the default branch on GitHub has all their commits |
 | `--force` | Deletes branches with commits not pushed, or changed on GitHub since the PR, too. They are kept otherwise |
 
 Deletes local branches of your merged and closed PRs. The default branch stays, and so do branches
@@ -608,6 +609,10 @@ checked out in a worktree, which are for [`worktree prune`](#worktree).
 On GitHub, protected branches and the head or base of an open PR stay too, even with `--force`. A
 branch that moves after the check is left alone. `-R you/fork` prunes your fork, going by the PRs you
 opened from it.
+
+`--merged` counts a commit that was rebased or cherry-picked unchanged, but not one squashed with
+others. With `--remote` it takes only branches whose last commit is yours. A marker branch such as
+`stable` counts too unless it is protected, so look at `--dry-run` first.
 
 ### inbox clean
 

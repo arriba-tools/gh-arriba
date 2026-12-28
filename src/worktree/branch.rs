@@ -6,10 +6,13 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::remote::{self, RemoteReport};
-use super::{Local, finished, origins, parse_list, parse_track, pick_pr, repo_root, unsaved};
-use crate::api::default_branch;
+use super::landed::{Landed, fetch_commits};
+use super::remote::{Remote, RemoteReport, push_remote};
+use super::{
+    Local, finished, origins, parse_list, parse_track, pick_pr, remote_for, repo_root, unsaved,
+};
 use crate::api::pulls::{self, BranchPr};
+use crate::api::{branch_head, default_branch};
 use crate::cli::{BranchCommand, BranchPruneArgs};
 use crate::context::{Ctx, git_in};
 use crate::{output, prompt};
@@ -37,7 +40,7 @@ pub(super) struct Candidate {
     pub branch: String,
     /// The commit the branch pointed at when checked.
     pub head: String,
-    /// Why the branch is done with, as in `PR #42 merged`.
+    /// Why the branch is done with, as in `PR #42 merged` or `all commits in main`.
     pub reason: String,
     /// Why it stays anyway, such as unpushed commits.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,24 +139,28 @@ fn branches(ctx: &Ctx, root: &Path, default: &str) -> Result<Vec<Branch>> {
     Ok(out)
 }
 
-/// The branches of the viewer's own PRs that merged or closed that no worktree has checked out.
-/// Each is kept when it holds commits the remote lacks, unless `force` is set. `on_remote` tells
-/// whether a commit is reachable from a remote branch.
+/// The branches no worktree has checked out that belong to the viewer's own merged or closed PRs,
+/// or that have no PR and whose commits `landed` has. A PR's branch is kept when it holds commits
+/// the remote lacks, unless `force` is set. `on_remote` tells whether a commit is reachable from a
+/// remote branch.
 fn plan(
     branches: &[Branch],
     viewer: &str,
     force: bool,
+    landed: &Landed,
     on_remote: impl Fn(&str) -> bool,
 ) -> Vec<Candidate> {
     branches
         .iter()
         .filter(|b| !b.in_worktree)
         .filter_map(|b| {
-            let p = b.pr.as_ref()?;
-            let reason = finished(p, viewer)?;
-            let kept = unsaved(&b.local, force, || {
-                p.head_oid == b.head || on_remote(&b.head)
-            });
+            let (reason, kept) = match &b.pr {
+                Some(p) => {
+                    let pushed = || p.head_oid == b.head || on_remote(&b.head);
+                    (finished(p, viewer)?, unsaved(&b.local, force, pushed))
+                }
+                None => (landed.reason(&b.head)?, None),
+            };
             Some(Candidate {
                 branch: b.name.clone(),
                 head: b.head.clone(),
@@ -182,14 +189,36 @@ fn prune_at(ctx: &Ctx, root: &Path, args: &BranchPruneArgs) -> Result<()> {
         // Release the branches of worktrees whose directories were already deleted.
         git_in(root, &["worktree", "prune"])?;
     }
-    let default = default_branch(&ctx.client, &ctx.repo()?)?;
+    let repo = ctx.repo()?;
+    let default = default_branch(&ctx.client, &repo)?;
     let branches = branches(ctx, root, &default)?;
     let viewer = ctx.client.viewer()?;
+    let github = match args.remote {
+        true => Some(Remote::load(ctx, root, &default)?),
+        false => None,
+    };
+    let landed = if args.merged {
+        let base = branch_head(&ctx.client, &repo, &default)?;
+        let mut on_github = vec![base.as_str()];
+        if let Some(g) = &github {
+            on_github.extend(g.unclaimed_heads(viewer));
+        }
+        let source = match push_remote(root, &repo) {
+            Ok(r) => r.url,
+            Err(_) => remote_for(root, &repo),
+        };
+        fetch_commits(root, &source, &on_github)?;
+        let no_pr = branches.iter().filter(|b| b.pr.is_none() && !b.in_worktree);
+        let heads = no_pr.map(|b| b.head.as_str()).chain(on_github).collect();
+        Landed::find(root, &default, &base, &heads)
+    } else {
+        Landed::default()
+    };
     let on_remote = |oid: &str| {
         git_in(root, &["branch", "-r", "--contains", oid]).is_ok_and(|s| !s.trim().is_empty())
     };
     let (kept, removed): (Vec<Candidate>, Vec<Candidate>) =
-        plan(&branches, viewer, args.force, on_remote)
+        plan(&branches, viewer, args.force, &landed, on_remote)
             .into_iter()
             .partition(|c| c.kept.is_some());
     let in_worktrees = branches
@@ -198,10 +227,7 @@ fn prune_at(ctx: &Ctx, root: &Path, args: &BranchPruneArgs) -> Result<()> {
         .map(|b| b.name.clone())
         .collect();
     // Decided before any deletion, since a remote branch is what makes some local ones safe to drop.
-    let remote = match args.remote {
-        true => Some(remote::check(ctx, root, &default, args.force)?),
-        false => None,
-    };
+    let remote = github.map(|g| g.plan(viewer, args.force, &landed));
     let mut report = PruneReport {
         removed,
         kept,
@@ -361,8 +387,9 @@ mod tests {
             plan.into_iter().map(|c| (c.branch, c.kept)).collect()
         };
         let s = |v: &str| v.to_string();
+        let none = Landed::default();
         assert_eq!(
-            summary(plan(&branches, "Me", false, |_| false)),
+            summary(plan(&branches, "Me", false, &none, |_| false)),
             [
                 (s("done"), None),
                 (s("moved"), Some(s("commits on no remote branch"))),
@@ -370,9 +397,22 @@ mod tests {
             ]
         );
         // A remote branch holding the commit, and --force, each let more go.
-        let plan_of = |force, on_remote: bool| summary(plan(&branches, "me", force, |_| on_remote));
+        let plan_of =
+            |force, on_remote: bool| summary(plan(&branches, "me", force, &none, |_| on_remote));
         assert!(plan_of(false, true).contains(&(s("moved"), None)));
         assert!(plan_of(true, false).contains(&(s("ahead"), None)));
+        // Landed commits free only the branch with no PR.
+        let landed = Landed {
+            branch: "main".into(),
+            heads: [pr_head.to_string()].into(),
+        };
+        let plan = plan(&branches, "me", false, &landed, |_| false);
+        let freed: Vec<&Candidate> = plan.iter().filter(|c| !c.reason.contains("PR")).collect();
+        assert_eq!(freed.len(), 1);
+        assert_eq!(
+            (freed[0].branch.as_str(), freed[0].reason.as_str()),
+            ("no-pr", "all commits in main")
+        );
     }
 
     #[test]
@@ -385,6 +425,7 @@ mod tests {
         s.git(&["checkout", "--quiet", "main"]);
         // A tag of the same name makes git spell the branch heads/fix/old in short form.
         s.git(&["tag", "fix/old"]);
+        s.git(&["branch", "wip/none"]);
         let mut server = Server::new();
         mock_lookup(
             &mut server,
@@ -400,6 +441,7 @@ mod tests {
         let args = |dry_run| BranchPruneArgs {
             dry_run,
             remote: false,
+            merged: false,
             force: false,
         };
         let listed = |b: &str| !s.git(&["branch", "--list", b]).is_empty();
@@ -408,7 +450,7 @@ mod tests {
         assert!(listed("fix/old"));
         prune_at(&ctx(&server, false), &s.root(), &args(false)).unwrap();
         assert!(!listed("fix/old"));
-        assert!(listed("main"));
+        assert!(listed("main") && listed("wip/none"));
     }
 
     #[test]
@@ -425,6 +467,9 @@ mod tests {
             "HEAD:refs/heads/fix/remote-only",
         ]);
         s.git(&["checkout", "--quiet", "main"]);
+        let main = s.git(&["rev-parse", "main"]);
+        s.git(&["branch", "wip/none", "main"]);
+        s.git(&["push", "--quiet", "origin", "main:refs/heads/wip/landed"]);
         let done = json!({
             "number": 42, "state": "MERGED", "headRefOid": head,
             "author": {"login": "me"}, "commits": {"nodes": []}
@@ -434,6 +479,10 @@ mod tests {
         server
             .mock("GET", "/repos/o/r")
             .with_body(r#"{"default_branch": "main"}"#)
+            .create();
+        server
+            .mock("GET", "/repos/o/r/branches/main")
+            .with_body(json!({"commit": {"sha": main}}).to_string())
             .create();
         server
             .mock("GET", "/repos/o/r/branches?protected=true&per_page=100")
@@ -458,24 +507,36 @@ mod tests {
                 json!([{
                     "name": "fix/remote-only", "target": {"oid": head},
                     "open": {"nodes": []}, "associatedPullRequests": {"nodes": [done]}
+                }, {
+                    "name": "wip/landed",
+                    "target": {"oid": main, "author": {"user": {"login": "me"}}},
+                    "open": {"nodes": []}, "associatedPullRequests": {"nodes": []}
                 }]),
             ))
             .create();
         let args = |dry_run| BranchPruneArgs {
             dry_run,
             remote: true,
+            merged: true,
             force: false,
         };
-        let listed = || {
-            let local = s.git(&["branch", "--list", "fix/old"]);
-            let remote = s.git(&["ls-remote", "--heads", "origin", "fix/remote-only"]);
-            (!local.is_empty(), !remote.is_empty())
+        let left = || {
+            let format = "--format=%(refname:lstrip=2)";
+            let local = s.git(&["for-each-ref", format, "refs/heads"]);
+            let remote = s.git(&["ls-remote", "--heads", "origin"]);
+            let remote = remote.lines().filter_map(|l| l.split_once("refs/heads/"));
+            (
+                local.lines().map(str::to_string).collect::<Vec<_>>(),
+                remote.map(|(_, b)| b.to_string()).collect::<Vec<_>>(),
+            )
         };
+        let all = left();
+        assert_eq!((all.0.len(), all.1.len()), (3, 3));
 
         prune_at(&ctx(&server, true), &s.root(), &args(true)).unwrap();
-        assert_eq!(listed(), (true, true));
+        assert_eq!(left(), all);
         prune_at(&ctx(&server, false), &s.root(), &args(false)).unwrap();
-        assert_eq!(listed(), (false, false));
+        assert_eq!(left(), (vec!["main".to_string()], vec!["main".to_string()]));
     }
 
     #[test]

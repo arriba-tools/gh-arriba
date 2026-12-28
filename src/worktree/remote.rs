@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 use super::branch::Candidate;
+use super::landed::Landed;
 use super::{finished, repo_of_url};
 use crate::api::pulls::{self, RemoteBranch};
 use crate::api::{Repo, github_host, protected_branches};
@@ -36,10 +37,16 @@ struct Guards {
     bases: HashMap<String, u64>,
 }
 
-/// The branches of the viewer's own PRs that merged or closed, for a repo on GitHub. Each is kept
-/// when a guard covers it, or when it no longer points at the PR's last commit, unless `force` is
-/// set.
-fn plan(branches: &[RemoteBranch], viewer: &str, force: bool, guards: &Guards) -> Vec<Candidate> {
+/// The branches of the viewer's own PRs that merged or closed, for a repo on GitHub, and those with
+/// no PR whose commits `landed` has. Each is kept when a guard covers it, or when it no longer
+/// points at the PR's last commit, unless `force` is set.
+fn plan(
+    branches: &[RemoteBranch],
+    viewer: &str,
+    force: bool,
+    guards: &Guards,
+    landed: &Landed,
+) -> Vec<Candidate> {
     branches
         .iter()
         .filter(|b| b.name != guards.default && !b.open)
@@ -50,7 +57,11 @@ fn plan(branches: &[RemoteBranch], viewer: &str, force: bool, guards: &Guards) -
                 .filter_map(|p| Some((p.head_oid == b.head, finished(p, viewer)?)))
                 .collect();
             // A reused branch has several PRs, and the one that ended at this commit covers it.
-            let (unchanged, reason) = mine.iter().find(|(same, _)| *same).or(mine.first())?;
+            let (unchanged, reason) = match mine.iter().find(|(same, _)| *same).or(mine.first()) {
+                Some((unchanged, reason)) => (*unchanged, reason.clone()),
+                None if unclaimed(b, viewer) => (true, landed.reason(&b.head)?),
+                None => return None,
+            };
             let kept = if guards.protected.contains(&b.name) {
                 Some("protected".to_string())
             } else if let Some(n) = guards.bases.get(&b.name) {
@@ -61,35 +72,66 @@ fn plan(branches: &[RemoteBranch], viewer: &str, force: bool, guards: &Guards) -
             Some(Candidate {
                 branch: b.name.clone(),
                 head: b.head.clone(),
-                reason: reason.clone(),
+                reason,
                 kept,
             })
         })
         .collect()
 }
 
-/// Look the branches of the repository up on GitHub and decide which go, deleting nothing.
-pub(super) fn check(ctx: &Ctx, root: &Path, default: &str, force: bool) -> Result<RemoteReport> {
-    let repo = ctx.repo()?;
-    let name = push_remote(root, &repo)?;
-    let guards = Guards {
-        default: default.to_string(),
-        protected: protected_branches(&ctx.client, &repo)?,
-        bases: pulls::open_prs(&ctx.client, &repo)?
+/// Whether a branch has no PR to go by but its last commit is the viewer's.
+fn unclaimed(b: &RemoteBranch, viewer: &str) -> bool {
+    let theirs = |a: &str| a.eq_ignore_ascii_case(viewer);
+    b.prs.is_empty() && !b.open && b.author.as_deref().is_some_and(theirs)
+}
+
+/// The repository's branches on GitHub, and what decides which of them stay.
+pub(super) struct Remote {
+    /// The git remote that pushes to the repository.
+    pub name: String,
+    branches: Vec<RemoteBranch>,
+    guards: Guards,
+}
+
+impl Remote {
+    pub fn load(ctx: &Ctx, root: &Path, default: &str) -> Result<Self> {
+        let repo = ctx.repo()?;
+        let name = push_remote(root, &repo)?.name;
+        let guards = Guards {
+            default: default.to_string(),
+            protected: protected_branches(&ctx.client, &repo)?,
+            bases: pulls::open_prs(&ctx.client, &repo)?
+                .into_iter()
+                .map(|p| (p.base_ref, p.number))
+                .collect(),
+        };
+        Ok(Remote {
+            name,
+            branches: pulls::remote_branches(&ctx.client, &repo)?,
+            guards,
+        })
+    }
+
+    /// The commits of the viewer's branches that have no PR.
+    pub fn unclaimed_heads(&self, viewer: &str) -> impl Iterator<Item = &str> {
+        self.branches
+            .iter()
+            .filter(move |b| unclaimed(b, viewer))
+            .map(|b| b.head.as_str())
+    }
+
+    /// Decide which branches go, deleting nothing.
+    pub fn plan(self, viewer: &str, force: bool, landed: &Landed) -> RemoteReport {
+        let (kept, removed) = plan(&self.branches, viewer, force, &self.guards, landed)
             .into_iter()
-            .map(|p| (p.base_ref, p.number))
-            .collect(),
-    };
-    let branches = pulls::remote_branches(&ctx.client, &repo)?;
-    let (kept, removed) = plan(&branches, ctx.client.viewer()?, force, &guards)
-        .into_iter()
-        .partition(|c| c.kept.is_some());
-    Ok(RemoteReport {
-        name,
-        removed,
-        kept,
-        failed: Vec::new(),
-    })
+            .partition(|c| c.kept.is_some());
+        RemoteReport {
+            name: self.name,
+            removed,
+            kept,
+            failed: Vec::new(),
+        }
+    }
 }
 
 impl RemoteReport {
@@ -163,8 +205,16 @@ fn parse_push(text: &str) -> HashMap<&str, (char, &str)> {
         .collect()
 }
 
+/// A git remote that pushes to the repository and nowhere else.
+#[derive(Debug)]
+pub(super) struct PushRemote {
+    pub name: String,
+    /// The push URL, since the remote may fetch from somewhere else.
+    pub url: String,
+}
+
 /// The remote of the repository at `root` to delete branches of `repo` through.
-fn push_remote(root: &Path, repo: &Repo) -> Result<String> {
+pub(super) fn push_remote(root: &Path, repo: &Repo) -> Result<PushRemote> {
     let host = github_host();
     pick_push_remote(&git_in(root, &["remote", "-v"])?, repo, &host, ssh_host)
         .with_context(|| format!("No git remote pushes only to {repo} on {host}"))
@@ -177,7 +227,7 @@ fn pick_push_remote(
     repo: &Repo,
     host: &str,
     ssh_host: impl Fn(&str) -> Option<String>,
-) -> Option<String> {
+) -> Option<PushRemote> {
     let want = repo.to_string();
     let pushes: Vec<(&str, &str)> = remotes
         .lines()
@@ -194,7 +244,10 @@ fn pick_push_remote(
                 && repo_of_url(url).is_some_and(|r| r.eq_ignore_ascii_case(&want))
                 && leads_to(url, host, &ssh_host)
         })
-        .map(|(name, _)| name.to_string())
+        .map(|(name, url)| PushRemote {
+            name: name.to_string(),
+            url: url.to_string(),
+        })
 }
 
 /// Whether a remote URL, as in `https://host/o/r` or `git@host:o/r`, leads to `host`.
@@ -238,6 +291,7 @@ mod tests {
         RemoteBranch {
             name: name.into(),
             head: head.into(),
+            author: Some("me".into()),
             prs: vec![pr(42, "me", state)],
             open: state == "OPEN",
         }
@@ -256,8 +310,15 @@ mod tests {
     fn plan_takes_finished_branches_and_respects_guards() {
         let mut theirs = branch("theirs", TIP, "MERGED");
         theirs.prs[0].author = "teammate".into();
-        let mut no_pr = branch("no-pr", TIP, "MERGED");
-        no_pr.prs.clear();
+        let no_pr = |name: &str, head: &str| {
+            let mut b = branch(name, head, "MERGED");
+            b.prs.clear();
+            b
+        };
+        let mut teammates = no_pr("teammates", TIP);
+        teammates.author = Some("teammate".into());
+        let mut unknown = no_pr("unknown", TIP);
+        unknown.author = None;
         let mut reopened = branch("reopened", TIP, "MERGED");
         reopened.open = true;
         let mut reused = branch("reused", TIP, "MERGED");
@@ -272,17 +333,21 @@ mod tests {
             branch("stack", TIP, "MERGED"),
             branch("open", TIP, "OPEN"),
             theirs,
-            no_pr,
             reopened,
             reused,
+            no_pr("landed", TIP),
+            no_pr("landed-stable", TIP),
+            no_pr("unique", "9999"),
+            teammates,
+            unknown,
         ];
         let guards = Guards {
             default: "main".into(),
-            protected: ["stable".to_string()].into(),
+            protected: ["stable".to_string(), "landed-stable".to_string()].into(),
             bases: [("stack".to_string(), 7)].into(),
         };
-        let summary = |force| -> Vec<(String, String, Option<String>)> {
-            plan(&branches, "Me", force, &guards)
+        let summary = |force, landed: &Landed| -> Vec<(String, String, Option<String>)> {
+            plan(&branches, "Me", force, &guards, landed)
                 .into_iter()
                 .map(|c| (c.branch, c.reason, c.kept))
                 .collect()
@@ -301,10 +366,22 @@ mod tests {
             row("stack", "PR #42 merged", Some("base of open PR #7")),
             row("reused", "PR #42 merged", None),
         ];
-        assert_eq!(summary(false), want);
+        assert_eq!(summary(false, &Landed::default()), want);
         // Force lets the changed branch go, but not the guarded ones.
         want[1].2 = None;
-        assert_eq!(summary(true), want);
+        assert_eq!(summary(true, &Landed::default()), want);
+        // Branches with no PR go once the default branch has their commits.
+        let landed = Landed {
+            branch: "main".into(),
+            heads: [TIP.to_string()].into(),
+        };
+        want.push(row("landed", "all commits in main", None));
+        want.push(row(
+            "landed-stable",
+            "all commits in main",
+            Some("protected"),
+        ));
+        assert_eq!(summary(true, &landed), want);
     }
 
     #[test]
@@ -314,7 +391,9 @@ mod tests {
             "work" | "github.com-work" => Some("github.com".to_string()),
             other => Some(other.to_string()),
         };
-        let find = |remotes: &str| pick_push_remote(remotes, &repo, "github.com", ssh);
+        let find = |remotes: &str| {
+            pick_push_remote(remotes, &repo, "github.com", ssh).map(|r| (r.name, r.url))
+        };
         let line = |name: &str, url: &str| format!("{name}\t{url} (fetch)\n{name}\t{url} (push)\n");
         let others: String = [
             "git@gitlab.com:o/r.git",
@@ -340,7 +419,7 @@ mod tests {
             "work:o/r.git",
         ] {
             let remotes = others.clone() + &line("origin", url);
-            assert_eq!(find(&remotes).as_deref(), Some("origin"), "{url}");
+            assert_eq!(find(&remotes), Some(("origin".into(), url.into())));
         }
         // Fetches from o/r but pushes to a fork, so deleting through it would hit the fork.
         let triangular = "origin\tgit@github.com:o/r (fetch)\norigin\tgit@github.com:me/r (push)\n";
