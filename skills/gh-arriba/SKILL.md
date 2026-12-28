@@ -123,6 +123,11 @@ Check each artifact's commit before relying on it. Only `head` matches the curre
 `"outdated": true` in JSON, when the commented lines have changed since. `pr comment show` and
 `pr comment edit` take a comment's URL or ID, and edit replaces the body of one you posted.
 
+`--review-bodies` adds the CodeRabbit findings that have no thread, under `findings` in JSON. There
+is nothing to reply to or resolve, so each stays listed after it is fixed. An `architecture` finding
+is about the whole change, and its `path` and `line` are null. If a warning on stderr says some
+findings couldn't be read, open the review it links to, since the count is then too low.
+
 ## Pending Reviews
 
 GitHub allows one pending review per user, so these add to it rather than starting another.
