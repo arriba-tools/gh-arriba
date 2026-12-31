@@ -6,13 +6,11 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::landed::{Landed, fetch_commits};
-use super::remote::{Remote, RemoteReport, push_remote};
-use super::{
-    Local, finished, origins, parse_list, parse_track, pick_pr, remote_for, repo_root, unsaved,
-};
+use super::landed::{Landed, fetch_base};
+use super::remote::{Remote, RemoteReport};
+use super::{Local, finished, origins, parse_list, parse_track, pick_pr, repo_root, unsaved};
+use crate::api::default_branch;
 use crate::api::pulls::{self, BranchPr};
-use crate::api::{branch_head, default_branch};
 use crate::cli::{BranchCommand, BranchPruneArgs};
 use crate::context::{Ctx, git_in};
 use crate::{output, prompt};
@@ -198,16 +196,11 @@ fn prune_at(ctx: &Ctx, root: &Path, args: &BranchPruneArgs) -> Result<()> {
         false => None,
     };
     let landed = if args.merged {
-        let base = branch_head(&ctx.client, &repo, &default)?;
-        let mut on_github = vec![base.as_str()];
-        if let Some(g) = &github {
-            on_github.extend(g.unclaimed_heads(viewer));
-        }
-        let source = match push_remote(root, &repo) {
-            Ok(r) => r.url,
-            Err(_) => remote_for(root, &repo),
-        };
-        fetch_commits(root, &source, &on_github)?;
+        let on_github: Vec<&str> = github
+            .iter()
+            .flat_map(|g| g.unclaimed_heads(viewer))
+            .collect();
+        let base = fetch_base(ctx, root, &repo, &default, &on_github)?;
         let no_pr = branches.iter().filter(|b| b.pr.is_none() && !b.in_worktree);
         let heads = no_pr.map(|b| b.head.as_str()).chain(on_github).collect();
         Landed::find(root, &default, &base, &heads)

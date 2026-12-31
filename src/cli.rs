@@ -1045,6 +1045,10 @@ pub struct WorktreePruneArgs {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Remove worktrees with no PR too, when the default branch on GitHub has all their changes
+    #[arg(long)]
+    pub merged: bool,
+
     /// Remove worktrees with uncommitted changes or unpushed commits too
     #[arg(long)]
     pub force: bool,
