@@ -7,7 +7,7 @@ use crate::api::Repo;
 use crate::api::pulls::{self, BranchPr, fetch_pr};
 use crate::cli::{WorktreeAddArgs, WorktreeCommand, WorktreePruneArgs};
 use crate::context::{Ctx, git, git_in};
-use crate::{output, prompt};
+use crate::{output, parallel, prompt};
 
 pub mod branch;
 mod landed;
@@ -235,8 +235,9 @@ fn rows(ctx: &Ctx, root: &Path) -> Result<Vec<Row>> {
     } else {
         (None, Default::default(), String::new())
     };
+    let locals = parallel::map(&worktrees, |w| local_state(root, w));
     let mut rows = Vec::new();
-    for (w, o) in worktrees.into_iter().zip(origins) {
+    for ((w, o), local) in worktrees.into_iter().zip(origins).zip(locals) {
         let pr = match (&w.branch, o.recorded, &repo) {
             // The number was recorded when the worktree was made, so it needs no matching.
             (Some(_), Some(n), Some(repo)) => pulls::pr_by_number(&ctx.client, repo, n)?,
@@ -246,7 +247,7 @@ fn rows(ctx: &Ctx, root: &Path) -> Result<Vec<Row>> {
             _ => None,
         };
         rows.push(Row {
-            local: local_state(root, &w),
+            local,
             worktree: w,
             pr,
         });
