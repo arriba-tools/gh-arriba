@@ -40,7 +40,7 @@ pub(super) struct Candidate {
     pub branch: String,
     /// The commit the branch pointed at when checked.
     pub head: String,
-    /// Why the branch is done with, as in `PR #42 merged` or `all commits in main`.
+    /// Why the branch is done with, as in `PR #42 merged` or `all changes in main`.
     pub reason: String,
     /// Why it stays anyway, such as unpushed commits.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -140,7 +140,7 @@ fn branches(ctx: &Ctx, root: &Path, default: &str) -> Result<Vec<Branch>> {
 }
 
 /// The branches no worktree has checked out that belong to the viewer's own merged or closed PRs,
-/// or that have no PR and whose commits `landed` has. A PR's branch is kept when it holds commits
+/// or that have no PR and whose changes `landed` has. A PR's branch is kept when it holds commits
 /// the remote lacks, unless `force` is set. `on_remote` tells whether a commit is reachable from a
 /// remote branch.
 fn plan(
@@ -411,7 +411,7 @@ mod tests {
         assert_eq!(freed.len(), 1);
         assert_eq!(
             (freed[0].branch.as_str(), freed[0].reason.as_str()),
-            ("no-pr", "all commits in main")
+            ("no-pr", "all changes in main")
         );
     }
 

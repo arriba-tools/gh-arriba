@@ -375,10 +375,10 @@ mod tests {
             branch: "main".into(),
             heads: [TIP.to_string()].into(),
         };
-        want.push(row("landed", "all commits in main", None));
+        want.push(row("landed", "all changes in main", None));
         want.push(row(
             "landed-stable",
-            "all commits in main",
+            "all changes in main",
             Some("protected"),
         ));
         assert_eq!(summary(true, &landed), want);
