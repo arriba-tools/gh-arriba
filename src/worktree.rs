@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -87,7 +87,20 @@ struct Local {
     behind: u64,
     /// The upstream branch was deleted on the remote, as it usually is after a merge.
     upstream_gone: bool,
+    /// What git is in the middle of there, as in `rebase`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_progress: Option<&'static str>,
 }
+
+/// Files in a worktree's git directory that exist while git is in the middle of something.
+const IN_PROGRESS: [(&str, &str); 6] = [
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+    ("BISECT_LOG", "bisect"),
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+];
 
 /// Parse `%(upstream:track)`, as in `[ahead 2, behind 1]` or `[gone]`.
 fn parse_track(track: &str, local: &mut Local) {
@@ -110,6 +123,12 @@ fn local_state(root: &Path, wt: &Worktree) -> Local {
     local.changes = git_in(&wt.path, &["status", "--porcelain"])
         .map(|s| s.lines().count())
         .unwrap_or(0);
+    if let Ok(dir) = git_in(&wt.path, &["rev-parse", "--absolute-git-dir"]) {
+        let found = IN_PROGRESS
+            .iter()
+            .find(|(f, _)| Path::new(&dir).join(f).exists());
+        local.in_progress = found.map(|(_, what)| *what);
+    }
     if let Some(branch) = &wt.branch {
         let track = git_in(
             root,
@@ -285,6 +304,8 @@ struct Candidate {
     path: PathBuf,
     /// Absent for a detached HEAD.
     branch: Option<String>,
+    /// The commit the worktree was at when checked.
+    head: String,
     /// Why the worktree is done with, as in `PR #42 merged` or `all changes in main`.
     reason: String,
     /// Why it stays anyway, such as uncommitted changes.
@@ -310,6 +331,8 @@ fn finished(pr: &BranchPr, viewer: &str) -> Option<String> {
 fn unsaved(local: &Local, force: bool, pushed: impl FnOnce() -> bool) -> Option<String> {
     if force {
         None
+    } else if let Some(what) = local.in_progress {
+        Some(format!("{what} in progress"))
     } else if local.changes > 0 {
         Some(format!("{} uncommitted changes", local.changes))
     } else if local.ahead > 0 {
@@ -346,6 +369,7 @@ fn plan_prune(
                 // Commits the upstream lacks don't matter once the default branch has them.
                 let changes = Local {
                     changes: r.local.changes,
+                    in_progress: r.local.in_progress,
                     ..Local::default()
                 };
                 (reason, unsaved(&changes, force, || true))
@@ -357,6 +381,7 @@ fn plan_prune(
         out.push(Candidate {
             path: w.path.clone(),
             branch: w.branch.clone(),
+            head: w.head.clone(),
             reason,
             kept: match w.locked {
                 true => Some("locked".to_string()),
@@ -450,17 +475,7 @@ fn prune_at(ctx: &Ctx, root: &Path, args: &WorktreePruneArgs) -> Result<()> {
     }
     for c in &report.removed {
         let path = c.path.to_string_lossy();
-        let mut remove = vec!["worktree", "remove"];
-        if args.force {
-            remove.push("--force");
-        }
-        remove.push(&path);
-        // The branch of a squash-merged PR isn't merged as far as git knows, so it needs -D.
-        let result = git_in(root, &remove).and_then(|_| match &c.branch {
-            Some(b) => git_in(root, &["branch", "-D", b]),
-            None => Ok(String::new()),
-        });
-        if let Err(e) = result {
+        if let Err(e) = remove(root, c, args.force) {
             eprintln!("failed to remove {path}: {e:#}");
             report.failed.push(path.to_string());
         }
@@ -477,6 +492,27 @@ fn prune_at(ctx: &Ctx, root: &Path, args: &WorktreePruneArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Remove the worktree of `c` and its branch if it is still at the commit and on the branch the plan
+/// checked.
+fn remove(root: &Path, c: &Candidate, force: bool) -> Result<()> {
+    let head = git_in(&c.path, &["rev-parse", "HEAD"])?;
+    let branch = git_in(&c.path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+    if head != c.head || branch != c.branch {
+        bail!("it moved since the check, so run prune again");
+    }
+    let path = c.path.to_string_lossy();
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&path);
+    git_in(root, &args)?;
+    match &c.branch {
+        Some(b) => branch::delete(root, b, &c.head),
+        None => Ok(()),
+    }
 }
 
 fn finish(ctx: &Ctx, report: &PruneReport) -> Result<()> {
@@ -860,6 +896,7 @@ prunable gitdir file points to non-existent location
                         ahead: 1,
                         behind: 0,
                         upstream_gone: true,
+                        in_progress: None,
                     }
                 } else {
                     Local::default()
@@ -1119,6 +1156,10 @@ prunable gitdir file points to non-existent location
         detached.worktree.branch = None;
         let mut other = row("other", None, Local::default());
         other.worktree.head = "9999999999999999999999999999999999999999".into();
+        let rebasing = Local {
+            in_progress: Some("rebase"),
+            ..Local::default()
+        };
         let mut locked = row("locked", None, Local::default());
         locked.worktree.locked = true;
         let mut main = row("wip", None, Local::default());
@@ -1128,6 +1169,7 @@ prunable gitdir file points to non-existent location
             row("main", None, Local::default()),
             row("squashed", None, ahead),
             row("dirty", None, dirty),
+            row("rebasing", None, rebasing),
             row("open", Some("OPEN"), Local::default()),
             detached,
             other,
@@ -1151,6 +1193,11 @@ prunable gitdir file points to non-existent location
             [
                 ("/src/squashed", Some("squashed"), None),
                 ("/src/dirty", Some("dirty"), Some("1 uncommitted changes")),
+                (
+                    "/src/rebasing",
+                    Some("rebasing"),
+                    Some("rebase in progress")
+                ),
                 ("/src/detached", None, None),
                 ("/src/locked", Some("locked"), Some("locked")),
             ]
@@ -1183,6 +1230,8 @@ prunable gitdir file points to non-existent location
         let detached = add("detached", &["--detach", "task"]);
         let dirty = add("dirty", &["--detach", "task"]);
         std::fs::write(dirty.join("notes.md"), "todo").unwrap();
+        let bisecting = add("bisecting", &["--detach", "task"]);
+        git_in(&bisecting, &["bisect", "start"]).unwrap();
         let task = add("on-task", &["task"]);
         let wip = add("wip", &["-b", "wip", "task"]);
         std::fs::write(wip.join("b.txt"), "b\n").unwrap();
@@ -1215,7 +1264,7 @@ prunable gitdir file points to non-existent location
         assert!(detached.exists() && task.exists());
         prune(false, true);
         assert!(!detached.exists() && !task.exists());
-        assert!(dirty.join("notes.md").exists() && wip.exists());
+        assert!(dirty.join("notes.md").exists() && wip.exists() && bisecting.exists());
         assert!(s.git(&["branch", "--list", "task"]).is_empty());
         assert!(!s.git(&["branch", "--list", "wip"]).is_empty());
     }
@@ -1240,6 +1289,28 @@ prunable gitdir file points to non-existent location
         assert!(!path.exists());
         assert!(s.git(&["branch", "--list", "fix/done"]).is_empty());
         assert!(!s.git(&["worktree", "list"]).contains("fix/done"));
+    }
+
+    #[test]
+    fn remove_refuses_a_worktree_that_moved_since_the_check() {
+        let s = Scratch::new("moved");
+        let path = s.branch_worktree("fix/moved");
+        let mut c = Candidate {
+            path: path.clone(),
+            branch: Some("fix/moved".into()),
+            head: git_in(&path, &["rev-parse", "HEAD"]).unwrap(),
+            reason: String::new(),
+            kept: None,
+        };
+        git_in(&path, &["commit", "--quiet", "--allow-empty", "-m", "new"]).unwrap();
+        assert!(remove(&s.root(), &c, true).is_err());
+        c.head = git_in(&path, &["rev-parse", "HEAD"]).unwrap();
+        git_in(&path, &["checkout", "--quiet", "--detach"]).unwrap();
+        assert!(remove(&s.root(), &c, true).is_err());
+        assert!(path.exists());
+        git_in(&path, &["checkout", "--quiet", "fix/moved"]).unwrap();
+        remove(&s.root(), &c, false).unwrap();
+        assert!(!path.exists() && s.git(&["branch", "--list", "fix/moved"]).is_empty());
     }
 
     #[test]

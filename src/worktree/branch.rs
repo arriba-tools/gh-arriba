@@ -275,7 +275,7 @@ fn prune_at(ctx: &Ctx, root: &Path, args: &BranchPruneArgs) -> Result<()> {
         return Ok(());
     }
     for c in &report.removed {
-        if let Err(e) = delete(root, c) {
+        if let Err(e) = delete(root, &c.branch, &c.head) {
             eprintln!("failed to delete {}: {e:#}", c.branch);
             report.failed.push(c.branch.clone());
         }
@@ -301,14 +301,14 @@ fn prune_at(ctx: &Ctx, root: &Path, args: &BranchPruneArgs) -> Result<()> {
     Ok(())
 }
 
-/// Delete the branch of `c` if it still points at the commit the plan checked.
-fn delete(root: &Path, c: &Candidate) -> Result<()> {
-    let head = format!("refs/heads/{}", c.branch);
-    if git_in(root, &["rev-parse", "--verify", "--quiet", &head])? != c.head {
+/// Delete a branch if it still points at `head`, the commit the plan checked.
+pub(super) fn delete(root: &Path, branch: &str, head: &str) -> Result<()> {
+    let name = format!("refs/heads/{branch}");
+    if git_in(root, &["rev-parse", "--verify", "--quiet", &name])? != head {
         bail!("it moved since the check, so run prune again");
     }
     // The branch of a squash-merged PR isn't merged as far as git knows, so it needs -D.
-    git_in(root, &["branch", "-D", &c.branch]).map(drop)
+    git_in(root, &["branch", "-D", branch]).map(drop)
 }
 
 fn finish(ctx: &Ctx, report: &PruneReport) -> Result<()> {
@@ -548,19 +548,13 @@ mod tests {
         s.git(&["checkout", "--quiet", "fix/moved"]);
         s.commit("new.txt", "new\n");
         s.git(&["checkout", "--quiet", "main"]);
-        let candidate = |head: String| Candidate {
-            branch: "fix/moved".into(),
-            head,
-            reason: "PR #42 merged".into(),
-            kept: None,
-        };
         let listed = || !s.git(&["branch", "--list", "fix/moved"]).is_empty();
 
-        let err = delete(&s.root(), &candidate(checked)).unwrap_err();
+        let err = delete(&s.root(), "fix/moved", &checked).unwrap_err();
         assert!(err.to_string().contains("moved since the check"), "{err}");
         assert!(listed());
         let now = s.git(&["rev-parse", "fix/moved"]);
-        delete(&s.root(), &candidate(now)).unwrap();
+        delete(&s.root(), "fix/moved", &now).unwrap();
         assert!(!listed());
     }
 }
