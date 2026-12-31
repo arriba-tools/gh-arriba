@@ -3,8 +3,8 @@ use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::api::Repo;
 use crate::api::pulls::{self, BranchPr, fetch_pr};
+use crate::api::{Repo, default_branch};
 use crate::cli::{WorktreeAddArgs, WorktreeCommand, WorktreePruneArgs};
 use crate::context::{Ctx, git, git_in};
 use crate::{output, parallel, prompt};
@@ -12,6 +12,8 @@ use crate::{output, parallel, prompt};
 pub mod branch;
 mod landed;
 mod remote;
+
+use landed::{Landed, fetch_base};
 
 pub fn run(ctx: &Ctx, cmd: WorktreeCommand) -> Result<()> {
     match cmd {
@@ -281,8 +283,9 @@ fn list(ctx: &Ctx) -> Result<()> {
 #[derive(Debug, PartialEq, Serialize)]
 struct Candidate {
     path: PathBuf,
-    branch: String,
-    /// Why the worktree is done with, as in `PR #42 merged`.
+    /// Absent for a detached HEAD.
+    branch: Option<String>,
+    /// Why the worktree is done with, as in `PR #42 merged` or `all changes in main`.
     reason: String,
     /// Why it stays anyway, such as uncommitted changes.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -316,39 +319,49 @@ fn unsaved(local: &Local, force: bool, pushed: impl FnOnce() -> bool) -> Option<
     }
 }
 
-/// The worktrees of the viewer's own PRs that merged or closed. Worktrees of other people's PRs, and
-/// ones with no PR to tell whose they are, are never candidates. Each
-/// is kept when it is locked or holds work that isn't on the remote, unless `force` is set.
+/// The worktrees of the viewer's own PRs that merged or closed, and ones with no PR whose changes
+/// `landed` has. Worktrees of other people's PRs, and of the default branch, are never candidates.
+/// Each is kept when it is locked or holds work that isn't on the remote, unless `force` is set.
 /// `on_remote` tells whether a commit is reachable from a remote branch.
 fn plan_prune(
     rows: &[Row],
     viewer: &str,
     force: bool,
+    landed: &Landed,
     on_remote: impl Fn(&str) -> bool,
 ) -> Vec<Candidate> {
     let mut out = Vec::new();
     for r in rows {
         let w = &r.worktree;
-        let Some(branch) = &w.branch else {
-            continue;
-        };
         if w.main || w.bare || w.prunable {
             continue;
         }
-        let Some((p, reason)) = r.pr.as_ref().and_then(|p| Some((p, finished(p, viewer)?))) else {
-            continue;
-        };
-        let kept = match w.locked {
-            true => Some("locked".to_string()),
-            false => unsaved(&r.local, force, || {
-                p.head_oid == w.head || on_remote(&w.head)
+        let found = match &r.pr {
+            Some(p) => finished(p, viewer).map(|reason| {
+                let pushed = || p.head_oid == w.head || on_remote(&w.head);
+                (reason, unsaved(&r.local, force, pushed))
             }),
+            None if w.branch.as_deref() == Some(&landed.branch) => None,
+            None => landed.reason(&w.head).map(|reason| {
+                // Commits the upstream lacks don't matter once the default branch has them.
+                let changes = Local {
+                    changes: r.local.changes,
+                    ..Local::default()
+                };
+                (reason, unsaved(&changes, force, || true))
+            }),
+        };
+        let Some((reason, kept)) = found else {
+            continue;
         };
         out.push(Candidate {
             path: w.path.clone(),
-            branch: branch.clone(),
+            branch: w.branch.clone(),
             reason,
-            kept,
+            kept: match w.locked {
+                true => Some("locked".to_string()),
+                false => kept,
+            },
         });
     }
     out
@@ -374,11 +387,21 @@ fn prune_at(ctx: &Ctx, root: &Path, args: &WorktreePruneArgs) -> Result<()> {
         git_in(root, &["worktree", "prune"])?;
     }
     let rows = rows(ctx, root)?;
+    let landed = if args.merged {
+        let repo = ctx.repo()?;
+        let default = default_branch(&ctx.client, &repo)?;
+        let base = fetch_base(ctx, root, &repo, &default, &[])?;
+        let no_pr = rows.iter().filter(|r| r.pr.is_none() && !r.worktree.main);
+        let heads = no_pr.map(|r| r.worktree.head.as_str()).collect();
+        Landed::find(root, &default, &base, &heads)
+    } else {
+        Landed::default()
+    };
     let on_remote = |oid: &str| {
         git_in(root, &["branch", "-r", "--contains", oid]).is_ok_and(|s| !s.trim().is_empty())
     };
     let (kept, removed): (Vec<Candidate>, Vec<Candidate>) =
-        plan_prune(&rows, ctx.client.viewer()?, args.force, on_remote)
+        plan_prune(&rows, ctx.client.viewer()?, args.force, &landed, on_remote)
             .into_iter()
             .partition(|c| c.kept.is_some());
     let mut report = PruneReport {
@@ -433,7 +456,10 @@ fn prune_at(ctx: &Ctx, root: &Path, args: &WorktreePruneArgs) -> Result<()> {
         }
         remove.push(&path);
         // The branch of a squash-merged PR isn't merged as far as git knows, so it needs -D.
-        let result = git_in(root, &remove).and_then(|_| git_in(root, &["branch", "-D", &c.branch]));
+        let result = git_in(root, &remove).and_then(|_| match &c.branch {
+            Some(b) => git_in(root, &["branch", "-D", b]),
+            None => Ok(String::new()),
+        });
         if let Err(e) = result {
             eprintln!("failed to remove {path}: {e:#}");
             report.failed.push(path.to_string());
@@ -1038,12 +1064,13 @@ prunable gitdir file points to non-existent location
         ];
         let summary = |plan: Vec<Candidate>| -> Vec<(String, String, Option<String>)> {
             plan.into_iter()
-                .map(|c| (c.branch, c.reason, c.kept))
+                .map(|c| (c.branch.unwrap(), c.reason, c.kept))
                 .collect()
         };
         let s = |v: &str| v.to_string();
+        let none = Landed::default();
         assert_eq!(
-            summary(plan_prune(&rows, "Me", false, |_| false)),
+            summary(plan_prune(&rows, "Me", false, &none, |_| false)),
             vec![
                 (s("merged"), s("PR #42 merged"), None),
                 (s("closed"), s("PR #42 closed"), None),
@@ -1067,7 +1094,7 @@ prunable gitdir file points to non-existent location
         );
         // A remote branch holding the commit, and --force, each let more go, but never another
         // person's worktree or one with no PR.
-        let plan = summary(plan_prune(&rows, "me", true, |_| true));
+        let plan = summary(plan_prune(&rows, "me", true, &none, |_| true));
         assert!(plan.contains(&(s("moved"), s("PR #42 merged"), None)));
         assert!(plan.contains(&(s("dirty"), s("PR #42 merged"), None)));
         assert!(plan.contains(&(s("locked"), s("PR #42 closed"), Some(s("locked")))));
@@ -1078,11 +1105,119 @@ prunable gitdir file points to non-existent location
         );
     }
 
+    #[test]
+    fn plan_prune_takes_landed_worktrees_with_no_pr() {
+        let ahead = Local {
+            ahead: 2,
+            ..Local::default()
+        };
+        let dirty = Local {
+            changes: 1,
+            ..Local::default()
+        };
+        let mut detached = row("detached", None, Local::default());
+        detached.worktree.branch = None;
+        let mut other = row("other", None, Local::default());
+        other.worktree.head = "9999999999999999999999999999999999999999".into();
+        let mut locked = row("locked", None, Local::default());
+        locked.worktree.locked = true;
+        let mut main = row("wip", None, Local::default());
+        main.worktree.main = true;
+        let rows = vec![
+            main,
+            row("main", None, Local::default()),
+            row("squashed", None, ahead),
+            row("dirty", None, dirty),
+            row("open", Some("OPEN"), Local::default()),
+            detached,
+            other,
+            locked,
+        ];
+        let landed = Landed {
+            branch: "main".into(),
+            heads: [rows[0].worktree.head.clone()].into(),
+        };
+        let plan = plan_prune(&rows, "me", false, &landed, |_| false);
+        let summary: Vec<(&str, Option<&str>, Option<&str>)> = plan
+            .iter()
+            .map(|c| {
+                assert_eq!(c.reason, "all changes in main");
+                let path = c.path.to_str().unwrap();
+                (path, c.branch.as_deref(), c.kept.as_deref())
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("/src/squashed", Some("squashed"), None),
+                ("/src/dirty", Some("dirty"), Some("1 uncommitted changes")),
+                ("/src/detached", None, None),
+                ("/src/locked", Some("locked"), Some("locked")),
+            ]
+        );
+    }
+
     fn prune_args(dry_run: bool) -> WorktreePruneArgs {
         WorktreePruneArgs {
             dry_run,
+            merged: false,
             force: false,
         }
+    }
+
+    #[test]
+    fn prune_with_merged_removes_squashed_worktrees_with_no_pr() {
+        let s = Scratch::new("prune-merged");
+        s.serve_as_github();
+        s.git(&["checkout", "--quiet", "-b", "task"]);
+        s.commit("a.txt", "draft\n");
+        s.commit("a.txt", "final\n");
+        s.git(&["checkout", "--quiet", "main"]);
+        let add = |name: &str, args: &[&str]| {
+            let path = s.0.join(name);
+            let mut all = vec!["worktree", "add", "--quiet", path.to_str().unwrap()];
+            all.extend(args);
+            s.git(&all);
+            path
+        };
+        let detached = add("detached", &["--detach", "task"]);
+        let dirty = add("dirty", &["--detach", "task"]);
+        std::fs::write(dirty.join("notes.md"), "todo").unwrap();
+        let task = add("on-task", &["task"]);
+        let wip = add("wip", &["-b", "wip", "task"]);
+        std::fs::write(wip.join("b.txt"), "b\n").unwrap();
+        git_in(&wip, &["add", "b.txt"]).unwrap();
+        git_in(&wip, &["commit", "--quiet", "-m", "b"]).unwrap();
+        s.git(&["merge", "--quiet", "--squash", "task"]);
+        s.git(&["commit", "--quiet", "-m", "squashed"]);
+        s.git(&["push", "--quiet", "origin", "main"]);
+        let head = s.git(&["rev-parse", "main"]);
+
+        let mut server = Server::new();
+        mock_lookup(&mut server, json!([]));
+        server
+            .mock("GET", "/repos/o/r")
+            .with_body(r#"{"default_branch": "main"}"#)
+            .create();
+        server
+            .mock("GET", "/repos/o/r/branches/main")
+            .with_body(json!({"commit": {"sha": head}}).to_string())
+            .create();
+        let prune = |dry_run, merged| {
+            let args = WorktreePruneArgs {
+                merged,
+                ..prune_args(dry_run)
+            };
+            prune_at(&ctx(&server, true), &s.root(), &args).unwrap();
+        };
+        prune(false, false);
+        prune(true, true);
+        assert!(detached.exists() && task.exists());
+        prune(false, true);
+        assert!(!detached.exists() && !task.exists());
+        assert!(dirty.join("notes.md").exists() && wip.exists());
+        assert!(s.git(&["branch", "--list", "task"]).is_empty());
+        assert!(!s.git(&["branch", "--list", "wip"]).is_empty());
     }
 
     #[test]

@@ -588,7 +588,13 @@ It prints the files that commits add or change. GitHub lists at most 300 of them
 | Option of `prune` | Does |
 |-------------------|------|
 | `--dry-run` | Prints what would go, and removes nothing |
+| `--merged` | Removes worktrees with no PR too, when the default branch on GitHub has all their changes |
 | `--force` | Removes worktrees with work not committed or pushed too. They are kept otherwise |
+
+`--merged` decides as [`branch prune --merged`](#branch-prune) does, and takes worktrees with a
+detached HEAD too. A new worktree with no commits yet counts, so look at `--dry-run` first, and use
+`git worktree lock` on any to keep. Files git ignores go with a worktree, as with
+`git worktree remove`.
 
 ### branch prune
 

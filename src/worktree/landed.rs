@@ -1,11 +1,15 @@
-//! Find branches whose commits the default branch already has, for `branch prune --merged`.
+//! Find commits the default branch already has, for `branch prune --merged` and
+//! `worktree prune --merged`.
 
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
-use crate::context::{git_in, run_with_env};
+use super::remote::push_remote;
+use super::remote_for;
+use crate::api::{Repo, branch_head};
+use crate::context::{Ctx, git_in, run_with_env};
 use crate::parallel;
 
 /// Commits per fetch, which keeps the command line within the Windows limit.
@@ -22,7 +26,7 @@ const SQUASH_ENV: [(&str, &str); 6] = [
 ];
 
 /// Fetch commits that are on `remote`, by commit rather than by branch name, so no ref changes.
-pub(super) fn fetch_commits(root: &Path, remote: &str, commits: &[&str]) -> Result<()> {
+fn fetch_commits(root: &Path, remote: &str, commits: &[&str]) -> Result<()> {
     for batch in commits.chunks(FETCH_BATCH) {
         let mut fetch = vec![
             "fetch",
@@ -37,7 +41,26 @@ pub(super) fn fetch_commits(root: &Path, remote: &str, commits: &[&str]) -> Resu
     Ok(())
 }
 
-/// Branch heads whose commits the default branch on GitHub already has.
+/// Fetch the head of `default` on GitHub, and the commits `also` names there, and return that head.
+pub(super) fn fetch_base(
+    ctx: &Ctx,
+    root: &Path,
+    repo: &Repo,
+    default: &str,
+    also: &[&str],
+) -> Result<String> {
+    let base = branch_head(&ctx.client, repo, default)?;
+    let source = match push_remote(root, repo) {
+        Ok(r) => r.url,
+        Err(_) => remote_for(root, repo),
+    };
+    let mut commits = vec![base.as_str()];
+    commits.extend(also);
+    fetch_commits(root, &source, &commits)?;
+    Ok(base)
+}
+
+/// Heads whose commits the default branch on GitHub already has.
 #[derive(Debug, Default)]
 pub(super) struct Landed {
     /// The default branch.

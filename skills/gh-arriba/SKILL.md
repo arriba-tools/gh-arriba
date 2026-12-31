@@ -253,6 +253,7 @@ the markdown, when a URL does not open without signing in.
 | `gh arriba worktree list` | Worktrees with their PR, its state and checks, and unpushed work |
 | `gh arriba worktree add 123` | Check one of your PRs out into a new worktree |
 | `gh arriba worktree prune --dry-run` | Worktrees of your merged or closed PRs that prune would remove |
+| `gh arriba worktree prune --merged --dry-run` | The same, with worktrees that have no PR but whose changes are all in the default branch |
 | `gh arriba branch prune --dry-run` | Local branches of your merged or closed PRs that prune would delete |
 | `gh arriba branch prune --remote --dry-run` | The same, with the branches on GitHub |
 | `gh arriba branch prune --merged --dry-run` | The same, with branches that have no PR but whose changes are all in the default branch |
