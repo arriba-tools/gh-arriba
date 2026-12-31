@@ -1030,7 +1030,7 @@ pub struct BranchPruneArgs {
     #[arg(long)]
     pub remote: bool,
 
-    /// Delete branches with no PR too, when the default branch on GitHub has all their commits
+    /// Delete branches with no PR too, when the default branch on GitHub has all their changes
     #[arg(long)]
     pub merged: bool,
 
