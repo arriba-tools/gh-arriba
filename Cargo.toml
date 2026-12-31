@@ -1,6 +1,6 @@
 [package]
 name = "gh-arriba"
-version = "2.9.1"
+version = "2.10.0"
 edition = "2024"
 description = "GitHub CLI extension for review threads, CI retries, releases, Dependabot, and config sync"
 license = "MIT"
